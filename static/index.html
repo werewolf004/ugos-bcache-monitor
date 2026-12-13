@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bcache monitor</title>
+<style>
+:root{
+  --bg:#e9edf3; --win:#ffffff; --side:#f5f7fa; --line:#e3e7ee; --hover:#eef2f8;
+  --text:#1c2333; --text2:#576173; --text3:#8b94a3;
+  --pri:#2f6bff; --pri-h:#1d57e8; --pri-soft:#e9f0ff;
+  --good:#138a4f; --good-soft:#e5f5ec; --warn:#b5650a; --warn-soft:#fdf1e1;
+  --crit:#c93434; --crit-soft:#fce8e8; --neutral:#6b7485; --neutral-soft:#eef0f4;
+  --shadow:0 10px 40px rgba(25,35,60,.12); --r:10px;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#111419; --win:#1b1f26; --side:#171a20; --line:#2a303a; --hover:#232832;
+    --text:#e7eaf0; --text2:#a6aebb; --text3:#788292;
+    --pri:#5b8cff; --pri-h:#7aa2ff; --pri-soft:#22304d;
+    --good:#45c486; --good-soft:#16332a; --warn:#f0a34a; --warn-soft:#382a16;
+    --crit:#f07272; --crit-soft:#3b1f23; --neutral:#9aa3b2; --neutral-soft:#262b34;
+    --shadow:0 10px 40px rgba(0,0,0,.45);
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.45 "Inter","PingFang SC","Segoe UI",system-ui,sans-serif;padding:24px}
+button{font:inherit}
+.window{max-width:1200px;margin:0 auto;background:var(--win);border-radius:12px;box-shadow:var(--shadow);overflow:hidden;display:flex;flex-direction:column;min-height:calc(100vh - 48px)}
+.titlebar{height:48px;display:flex;align-items:center;gap:10px;padding:0 18px;border-bottom:1px solid var(--line)}
+.appicon{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,#4f86ff,#2a5ce0);display:grid;place-items:center}
+.appicon svg{width:15px;height:15px}
+.titlebar h1{font-size:15px;font-weight:600;margin:0}
+.titlebar .spacer{flex:1}
+.badge{font-size:12px;padding:2px 9px;border-radius:20px;background:var(--neutral-soft);color:var(--text2)}
+.badge.pri{background:var(--pri-soft);color:var(--pri)}
+.badge.warn{background:var(--warn-soft);color:var(--warn)}
+.conn{font-size:12px;color:var(--text3);display:flex;align-items:center;gap:6px}
+.conn i{width:7px;height:7px;border-radius:50%;background:var(--good)}
+.conn.off i{background:var(--crit)}
+.logout{display:flex;align-items:center;gap:6px;padding:5px 10px;margin-left:12px;font-size:13px;color:var(--text2)}
+.logout[hidden]{display:none}
+.main{flex:1;display:grid;grid-template-columns:230px 1fr;min-height:0}
+.side{background:var(--side);border-right:1px solid var(--line);padding:16px 10px}
+.side h3{font-size:12px;font-weight:500;color:var(--text3);margin:4px 10px 8px;text-transform:none}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav button{all:unset;cursor:pointer;display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:8px;color:var(--text)}
+.nav button:hover{background:var(--hover)}
+.nav button.active{background:var(--pri-soft);color:var(--pri)}
+.nav .dev{display:flex;flex-direction:column;line-height:1.25}
+.nav .dev small{font-size:12px;color:var(--text3)}
+.nav button.active small{color:var(--pri)}
+.content{padding:22px 26px;overflow:auto}
+.head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:18px;flex-wrap:wrap}
+.head h2{margin:0;font-size:20px;font-weight:600}
+.head p{margin:2px 0 0;color:var(--text2)}
+.btn{border:1px solid var(--line);background:var(--win);color:var(--text);padding:7px 16px;border-radius:8px;cursor:pointer}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--pri);border-color:var(--pri);color:#fff}
+.btn.primary:hover{background:var(--pri-h)}
+.btn.danger{color:var(--crit)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.tile{border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
+.tile .k{font-size:12px;color:var(--text2)}
+.tile .v{font-size:22px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}
+.tile .s{font-size:12px;color:var(--text3);margin-top:2px}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;padding:3px 10px 3px 6px;border-radius:20px}
+.status b{width:16px;height:16px;border-radius:50%;display:grid;place-items:center;font-size:11px;color:#fff}
+.status.good{background:var(--good-soft);color:var(--good)} .status.good b{background:var(--good)}
+.status.warn{background:var(--warn-soft);color:var(--warn)} .status.warn b{background:var(--warn)}
+.status.crit{background:var(--crit-soft);color:var(--crit)} .status.crit b{background:var(--crit)}
+.status.neutral{background:var(--neutral-soft);color:var(--neutral)} .status.neutral b{background:var(--neutral)}
+.card{border:1px solid var(--line);border-radius:var(--r);margin-bottom:16px}
+.card > header{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+.card > header h4{margin:0;font-size:14px;font-weight:600}
+.card .body{padding:14px 16px}
+.muted{color:var(--text2)}
+.small{font-size:12px;color:var(--text3)}
+.alert{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 14px;border-radius:8px;margin-bottom:16px;background:var(--warn-soft);color:var(--warn)}
+.alert.crit{background:var(--crit-soft);color:var(--crit)}
+.progress{height:8px;background:var(--neutral-soft);border-radius:4px;overflow:hidden;margin:10px 0 6px}
+.progress i{display:block;height:100%;background:var(--pri);border-radius:4px;transition:width .6s}
+.flushrow{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-weight:500;color:var(--text2);font-size:12px}
+th:first-child,td:first-child{text-align:left}
+tr:last-child td{border-bottom:0}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 24px}
+.kv div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px dashed var(--line);padding:5px 0}
+.kv span:first-child{color:var(--text2)}
+.chart{position:relative;height:190px}
+.chart svg{display:block;width:100%;height:100%}
+.chart .grid{stroke:var(--line);stroke-width:1}
+.chart .axis{fill:var(--text3);font-size:11px}
+.chart .line{fill:none;stroke:var(--pri);stroke-width:2;stroke-linejoin:round}
+.chart .area{fill:var(--pri);opacity:.10}
+.chart .cross{stroke:var(--text3);stroke-width:1;stroke-dasharray:3 3}
+.chart .dot{fill:var(--pri);stroke:var(--win);stroke-width:2}
+.tip{position:absolute;pointer-events:none;background:var(--win);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:8px;padding:6px 10px;font-size:12px;white-space:nowrap;transform:translate(-50%,-115%)}
+.tip b{display:block;font-size:13px;color:var(--text)}
+.empty{padding:60px 20px;text-align:center;color:var(--text2)}
+.modal-bg{position:fixed;inset:0;background:rgba(10,15,25,.45);display:none;align-items:center;justify-content:center;z-index:10}
+.modal-bg.open{display:flex}
+.modal{background:var(--win);border-radius:12px;box-shadow:var(--shadow);width:min(460px,92vw);padding:20px 22px}
+.modal h3{margin:0 0 10px;font-size:16px}
+.modal p{margin:0 0 10px;color:var(--text2)}
+.modal .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%);padding:9px 16px;border-radius:8px;box-shadow:var(--shadow);background:var(--win);border:1px solid var(--line);z-index:20;display:none}
+.toast.good{color:var(--good)} .toast.crit{color:var(--crit)}
+.navsep{height:1px;background:var(--line);margin:10px 6px}
+code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(--side);border:1px solid var(--line);padding:0 5px;border-radius:4px;font-size:12.5px}
+.doc p,.doc li{color:var(--text2);margin:0 0 8px}
+.doc ul{margin:0 0 8px;padding-left:20px}
+.doc h4{font-size:13px;margin:14px 0 4px;color:var(--text)}
+.doc .card .body > h4:first-child{margin-top:0}
+.cmd{position:relative;margin:4px 0 10px}
+.cmd pre{margin:0;background:var(--side);border:1px solid var(--line);border-radius:8px;padding:10px 90px 10px 12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--text);white-space:pre}
+.cmd .copy{position:absolute;top:6px;right:6px;padding:3px 10px;font-size:12px}
+.pwform{display:flex;flex-direction:column;gap:12px;max-width:380px}
+.pwform label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--text2)}
+.pwform input{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
+.pwform input:focus{outline:2px solid var(--pri-soft);border-color:var(--pri)}
+.alert.info{background:var(--pri-soft);color:var(--pri)}
+.qform{display:flex;flex-wrap:wrap;gap:16px 22px;align-items:flex-end}
+.qform label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--text2)}
+.qform label.check{flex-direction:row;align-items:center;gap:8px;color:var(--text);font-weight:500;flex-basis:100%}
+.qform input[type=time]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
+.qform input[type=checkbox]{width:17px;height:17px;accent-color:var(--pri)}
+.kv.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:760px){.kv.two{grid-template-columns:1fr}}
+.events{display:flex;flex-direction:column}
+.events div{display:grid;grid-template-columns:120px 80px 1fr;gap:10px;padding:6px 0;border-bottom:1px dashed var(--line);font-size:13px}
+.events div:last-child{border-bottom:0}
+.events span:first-child,.events span:nth-child(2){color:var(--text3);font-variant-numeric:tabular-nums}
+input[type=number]{width:70px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
+@media (max-width:760px){body{padding:0}.window{border-radius:0;min-height:100vh}.main{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line)}}
+.langs{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.langs button{all:unset;cursor:pointer;font-size:12px;padding:3px 8px;color:var(--text3)}
+.langs button.on{background:var(--pri-soft);color:var(--pri);font-weight:600}
+.langs button:hover:not(.on){background:var(--hover)}
+</style>
+<script src="i18n.js"></script>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <div class="appicon"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div>
+    <h1 id="appTitle"></h1>
+    <span id="modeBadges"></span>
+    <div class="spacer"></div>
+    <span id="langBox"></span>
+    <div class="conn" id="conn"><i></i><span></span></div>
+    <button class="btn logout" id="logout" data-action="logout" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H3"/></svg><span></span></button>
+  </div>
+  <div class="main">
+    <aside class="side">
+      <h3 id="sideTitle"></h3>
+      <nav class="nav" id="nav"></nav>
+    </aside>
+    <section class="content" id="content"><div class="empty" id="loading"></div></section>
+  </div>
+</div>
+
+<div class="modal-bg" id="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <h3 id="mTitle"></h3>
+    <div id="mBody"></div>
+    <div class="actions">
+      <button class="btn" data-action="modal-close" id="mCancel"></button>
+      <button class="btn primary" id="mOk"></button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let S = null, current = localStorage.getItem("bcm.dev"), hoverX = null, modalAction = null;
+
+/* ---- formatting (follows the selected language) */
+const num = (v, d) => v.toFixed(d).replace(".", t("dec"));
+function fmtBytes(b){ if(b==null) return "—"; const U=t("units"); let i=0,v=b; while(v>=1024 && i<U.length-1){v/=1024;i++} return (i? num(v, v<10?2:1) : v)+" "+U[i]; }
+function fmtDisk(b){ if(b==null) return "—"; const U=t("dunits"); let i=0,v=b; while(v>=1000 && i<U.length-1){v/=1000;i++} return num(v, v<10?1:0)+" "+U[i]; }
+const fmtN = n => n==null ? "—" : n.toLocaleString(t("locale"));
+const fmtPct = v => v==null ? "—" : t("pct",{v});
+const fmtRate = r => !r || r==="0" ? "—" : fmtBytes(parseSize(r))+"/s";
+function parseSize(s){ const m=/^\s*([\d.]+)\s*([kKMGTP]?)/.exec(s||""); if(!m) return null; const p={"":0,k:1,K:1,M:2,G:3,T:4,P:5}[m[2]]; return +m[1]*1024**p; }
+function fmtDur(s){ s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h? `${h} h ${String(m).padStart(2,"0")}` : m? `${m} min ${String(x).padStart(2,"0")} s` : `${x} s`; }
+const fmtTime = ts => new Date(ts*1000).toLocaleTimeString(t("locale"),{hour:"2-digit",minute:"2-digit"});
+const fmtDT = ts => new Date(ts*1000).toLocaleString(t("locale"),{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+
+const ST = {clean:{k:"st_clean",c:"good",i:"✓"}, dirty:{k:"st_dirty",c:"warn",i:"!"},
+  inconsistent:{k:"st_inconsistent",c:"crit",i:"✕"}, "no cache":{k:"st_nocache",c:"neutral",i:"–"}};
+const stLabel = s => ST[s] ? t(ST[s].k) : (s || t("st_unknown"));
+const pill = (cls,icon,label) => `<span class="status ${cls}"><b>${icon}</b>${esc(label)}</span>`;
+const status = s => { const x = ST[s] || {c:"neutral",i:"?"}; return pill(x.c, x.i, stLabel(s)); };
+const modeLabel = m => ({writeback:t("mode_writeback"), writethrough:t("mode_writethrough"), writearound:t("mode_writearound"), none:t("mode_none")})[m] || m || "—";
+
+/* ---- static texts */
+function applyStatic(){
+  document.title = t("page_title");
+  $("#appTitle").textContent = t("app_title");
+  $("#sideTitle").textContent = t("side_volumes");
+  $("#logout span").textContent = t("logout"); $("#logout").title = t("logout_title");
+  $("#mCancel").textContent = t("cancel");
+  $("#langBox").innerHTML = langSwitch();
+  if($("#loading")) $("#loading").textContent = t("loading");
+}
+
+/* ---- server access (X-BCM-Lang: messages from the server in the same language) */
+const HDR = () => ({"Content-Type":"application/json","X-BCM":"1","X-BCM-Lang":LANG});
+async function refresh(){
+  try{
+    const r = await fetch("api/status",{cache:"no-store",headers:{"X-BCM-Lang":LANG}});
+    if(r.status===401){ location.replace("login"); return; }
+    if(!r.ok) throw new Error(r.status);
+    S = await r.json(); setConn(true); render();
+  }catch(e){ setConn(false); }
+}
+function setConn(ok){ const c=$("#conn"); c.classList.toggle("off",!ok); c.querySelector("span").textContent = ok? t("connected") : t("disconnected"); }
+async function act(path, body){
+  try{
+    const r = await fetch(path,{method:"POST",headers:HDR(),body:JSON.stringify(body)});
+    if(r.status===401){ location.replace("login"); return; }
+    const j = await r.json().catch(()=>({}));
+    toast(r.ok ? (j.message||"OK") : (j.error||t("err_status",{s:r.status})), r.ok?"good":"crit");
+  }catch(e){ toast(t("net_error"),"crit"); }
+  refresh();
+}
+function toast(msg, cls){ const x=$("#toast"); x.textContent=msg; x.className="toast "+cls; x.style.display="block"; clearTimeout(x._h); x._h=setTimeout(()=>x.style.display="none",4000); }
+
+/* ---- security page */
+const SEC = "__security";
+const srcLabel = s => ({file:t("src_file"), env:t("src_env"), generated:t("src_generated")})[s] || s;
+function renderSecurity(){
+  if($("#pwForm")) return; // keep what is being typed
+  const a = S.auth || {};
+  const warn = a.enabled && a.source!=="file" ? `<div class="alert"><span>${t("sec_warn",{src:esc(srcLabel(a.source))})}</span></div>` : "";
+  $("#content").innerHTML = `
+    <div class="head"><div><h2>${t("sec_title")}</h2><p>${t("sec_sub")}</p></div></div>
+    ${warn}
+    <div class="card"><header><h4>${t("account")}</h4></header><div class="body"><div class="kv">
+      <div><span>${t("user")}</span><span>${a.enabled?esc(a.user):"—"}</span></div>
+      <div><span>${t("pw_source")}</span><span>${a.enabled?esc(srcLabel(a.source)):t("auth_off")}</span></div>
+    </div></div></div>
+    <div class="card"><header><h4>${t("change_pw")}</h4></header><div class="body">
+      <form id="pwForm" class="pwform" autocomplete="on">
+        <input type="text" name="username" value="${esc(a.user||"")}" autocomplete="username" hidden>
+        <label>${t("cur_pw")}<input type="password" id="pwCur" autocomplete="current-password" required></label>
+        <label>${t("new_pw")}<input type="password" id="pwNew" autocomplete="new-password" minlength="${a.min_length||10}" required></label>
+        <label>${t("confirm_pw")}<input type="password" id="pwConf" autocomplete="new-password" required></label>
+        <p class="small" style="margin:0">${t("pw_help",{n:a.min_length||10})}</p>
+        <div><button class="btn primary" type="submit" ${a.enabled?"":"disabled"}>${t("save")}</button></div>
+      </form></div></div>`;
+}
+
+/* ---- system checks (noatime) */
+const DOC = "__docs";
+const ATIME = {noatime:{c:"good",i:"✓"}, relatime:{c:"warn",i:"!"}, strictatime:{c:"crit",i:"!"}};
+const atimePill = m => { const x = ATIME[m.atime]||{c:"neutral",i:"?"}; return pill(x.c,x.i,m.atime); };
+function servicePill(s){
+  if(!s) return pill("neutral","?",t("unknown"));
+  if(s.installed && s.enabled) return pill("good","✓",t("svc_ok"));
+  return s.installed ? pill("warn","!",t("svc_disabled")) : pill("warn","!",t("svc_absent"));
+}
+function sysRows(sys, devName, inDocs){
+  if(!sys || !sys.visible) return `<div class="alert"><span>${t("hidden_mounts",{err: sys&&sys.error?" ("+esc(sys.error)+")":""})}</span></div>`;
+  const ms = sys.mounts.filter(m=>!devName || m.device===devName);
+  const rel = ms.some(m=>m.atime!=="noatime");
+  return `<div class="kv">
+      ${ms.map(m=>`<div><span>${t("mount",{mp:esc(m.mountpoint)})}</span><span>${atimePill(m)}</span></div>`).join("")}
+      <div><span>${t("svc")}</span><span>${servicePill(sys.noatime_service)}</span></div>
+      ${(sys.md_bitmaps||[]).map(b=>`<div><span>${t("bitmap",{md:esc(b.md)})}</span><span>${esc(b.time_base)} s</span></div>`).join("")}
+    </div>
+    ${rel?`<p class="small" style="margin:12px 0 0">${t("relatime_note")}${inDocs?t("relatime_docs"):t("relatime_link")}</p>`:""}`;
+}
+
+/* ---- documentation */
+const cmd = txt => `<div class="cmd"><pre>${esc(txt.trim())}</pre><button class="btn copy" data-action="copy" type="button">${t("copy")}</button></div>`;
+function renderDocs(){
+  if($("#docs") && $("#docs").dataset.lang===LANG){ $("#docsLive").innerHTML = sysRows(S.system, null, true); return; } // keep scroll position and selection
+  $("#content").innerHTML = `<div id="docs" class="doc" data-lang="${LANG}">
+    <div class="head"><div><h2>${t("d_title")}</h2><p>${t("d_sub")}</p></div></div>
+    <div class="card"><header><h4>${t("d_state")}</h4><span class="small">${t("live")}</span></header>
+      <div class="body" id="docsLive">${sysRows(S.system, null, true)}</div></div>
+    ${(DOCS[LANG]||DOCS.en)({cmd})}
+  </div>`;
+}
+async function copyText(x){
+  try{ if(navigator.clipboard && window.isSecureContext){ await navigator.clipboard.writeText(x); return true; } }catch(e){}
+  const ta = document.createElement("textarea"); ta.value = x; ta.style.position="fixed"; ta.style.opacity="0";
+  document.body.appendChild(ta); ta.select(); let ok=false; try{ ok = document.execCommand("copy"); }catch(e){} ta.remove(); return ok;
+}
+
+/* ---- quiet hours */
+const QUIET = "__quiet";
+const isPaused = name => S.schedule && S.schedule.paused && S.schedule.paused[name]!=null;
+const originLabel = o => t("orig_"+o);
+function quietSub(){
+  const q = S.schedule; if(!q) return "—";
+  if(!q.enabled) return t("sub_disabled");
+  if(Object.keys(q.paused||{}).length) return t("sub_paused",{end:q.end});
+  return t("sub_window",{start:q.start,end:q.end});
+}
+function quietLive(){
+  const q = S.schedule || {};
+  const rows = (S.devices||[]).filter(d=>!d.error).map(d=>{
+    const job = S.jobs[d.name], run = job && job.status==="running";
+    let st;
+    if(run) st = pill("neutral","…",t("q_flushing"));
+    else if(isPaused(d.name)) st = pill("good","✓",t("q_paused"));
+    else if(d.writeback_running==="0") st = pill("warn","!",t("q_stopped"));
+    else st = pill("neutral","–",t("q_normal"));
+    return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:q.max_dirty_gb}):""}</span></div>`;
+  }).join("");
+  const ev = (q.events||[]).slice(0,15);
+  return `<div class="kv two">
+      <div><span>${t("q_now")}</span><span>${esc(q.now||"—")} <span class="small">(${esc(q.tz||"?")})</span></span></div>
+      <div><span>${t("q_window")}</span><span>${q.enabled ? (q.in_window ? pill("good","✓",t("q_in")) : pill("neutral","–",t("q_out"))) : pill("neutral","–",t("sub_disabled"))}</span></div>
+      ${rows}
+    </div>
+    <h4 style="margin:16px 0 6px;font-size:13px">${t("q_log")}</h4>
+    ${ev.length ? `<div class="events">${ev.map(e=>`<div><span>${fmtDT(e[0])}</span><span>${esc(e[1])}</span><span>${esc(e[2])}</span></div>`).join("")}</div>`
+                : `<p class="small" style="margin:0">${t("q_nolog")}</p>`}`;
+}
+function renderQuiet(){
+  if($("#qForm") && $("#qForm").dataset.lang===LANG){ $("#qLive").innerHTML = quietLive(); return; } // keep what is being typed
+  const q = S.schedule || {}, ro = S.read_only;
+  $("#content").innerHTML = `
+    <div class="head"><div><h2>${t("q_title")}</h2><p>${t("q_sub")}</p></div></div>
+    <div class="card"><header><h4>${t("q_settings")}</h4></header><div class="body">
+      <form id="qForm" class="qform" data-lang="${LANG}">
+        <label class="check"><input type="checkbox" id="qOn" ${q.enabled?"checked":""} ${ro?"disabled":""}> ${t("q_enable")}</label>
+        <label>${t("q_start")}<input type="time" id="qStart" value="${esc(q.start||"21:00")}" required></label>
+        <label>${t("q_end")}<input type="time" id="qEnd" value="${esc(q.end||"06:00")}" required></label>
+        <label>${t("q_threshold")}<input type="number" id="qMax" min="1" max="10000" value="${q.max_dirty_gb||50}" required></label>
+        <div><button class="btn primary" type="submit" ${ro?"disabled":""}>${t("save")}</button></div>
+      </form>
+      ${ro?`<p class="small" style="margin:12px 0 0">${t("q_ro")}</p>`:""}
+    </div></div>
+    <div class="card"><header><h4>${t("q_state")}</h4><span class="small">${t("live")}</span></header><div class="body" id="qLive">${quietLive()}</div></div>
+    <div class="card doc"><header><h4>${t("q_how")}</h4></header><div class="body">${t("q_how_html")}</div></div>`;
+}
+
+document.addEventListener("submit", async e=>{
+  e.preventDefault();
+  if(e.target.id==="qForm"){
+    const body = {enabled:$("#qOn").checked, start:$("#qStart").value, end:$("#qEnd").value, max_dirty_gb:parseInt($("#qMax").value,10)};
+    if(!(body.max_dirty_gb>=1)) return toast(t("q_invalid"),"crit");
+    return act("api/schedule", body);
+  }
+  if(e.target.id!=="pwForm") return;
+  const cur=$("#pwCur").value, nw=$("#pwNew").value, cf=$("#pwConf").value, min=(S.auth||{}).min_length||10;
+  if(nw.length<min) return toast(t("min_chars",{n:min}),"crit");
+  if(nw!==cf) return toast(t("pw_mismatch"),"crit");
+  try{
+    const r = await fetch("api/password",{method:"POST",headers:HDR(),body:JSON.stringify({current:cur,new:nw})});
+    if(r.status===401){ location.replace("login"); return; }
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) return toast(j.error||t("err_status",{s:r.status}),"crit");
+    toast(j.message,"good");
+    $("#pwForm").remove(); renderSecurity();
+    refresh();
+  }catch(err){ toast(t("net_error"),"crit"); }
+});
+
+/* ---- layout */
+function navItem(id, label, sub, icon){
+  return `<button class="${current===id?"active":""}" data-dev="${id}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">${icon}</svg>
+      <span class="dev">${label}<small>${sub}</small></span></button>`;
+}
+function render(){
+  const devs = S.devices || [];
+  $("#logout").hidden = !(S.auth && S.auth.enabled);
+  $("#modeBadges").innerHTML = (S.demo?`<span class="badge pri">${t("demo")}</span> `:"") + (S.read_only?`<span class="badge warn">${t("read_only")}</span>`:"");
+  const sys = S.system || {};
+  const sysWarn = sys.visible && (sys.mounts.some(m=>m.atime!=="noatime") || !(sys.noatime_service && sys.noatime_service.installed && sys.noatime_service.enabled));
+  const extraNav = `<div class="navsep"></div>`
+    + navItem(QUIET, t("nav_quiet"), esc(quietSub()), '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>')
+    + navItem(SEC, t("nav_security"), S.auth&&S.auth.enabled&&S.auth.source!=="file"?t("sub_pw_change"):t("sub_pw"),
+        '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>')
+    + navItem(DOC, t("nav_docs"), sysWarn?t("sub_check"):t("sub_docs"),
+        '<path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5z"/><path d="M4 19.5A1.5 1.5 0 0 0 5.5 21H20v-3M8 7h8M8 11h6"/>');
+  const special = current===SEC || current===DOC || current===QUIET;
+  if(!special && !devs.find(d=>d.name===current)) current = devs.length ? devs[0].name : DOC;
+  $("#nav").innerHTML = devs.map(d=>{
+    const job = S.jobs[d.name];
+    const sub = job && job.status==="running" ? t("sub_flushing") : isPaused(d.name) ? t("sub_paused_dev") : stLabel(d.state);
+    return `<button class="${d.name===current?"active":""}" data-dev="${esc(d.name)}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
+      <span class="dev">${esc(d.name)}${d.backing?` <span class="small">· ${esc(d.backing)}</span>`:""}<small>${esc(sub)}</small></span></button>`;
+  }).join("") + extraNav;
+  if(current===SEC) return renderSecurity();
+  if(current===DOC) return renderDocs();
+  if(current===QUIET) return renderQuiet();
+  if(!devs.length){ $("#content").innerHTML = `<div class="empty">${t("no_dev")}</div>`; return; }
+  renderDevice(devs.find(d=>d.name===current));
+}
+
+/* ---- device page */
+function renderDevice(d){
+  if(d.error){ $("#content").innerHTML = `<div class="alert crit">${t("dev_error",{e:esc(d.error)})}</div>`; return; }
+  const job = S.jobs[d.name], running = job && job.status==="running";
+  const st = d.stats||{}, s5 = st.stats_five_minute||{}, sh = st.stats_hour||{}, sd = st.stats_day||{}, stt = st.stats_total||{};
+  const ro = S.read_only, paused = isPaused(d.name), q = S.schedule || {};
+  let alert = "";
+  if(paused && !running){
+    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.end),gb:q.max_dirty_gb})}</span>
+      <button class="btn" data-dev="${QUIET}">${t("settings_btn")}</button></div>`;
+  }else if(d.writeback_percent===0 && !running){
+    alert = `<div class="alert"><span>${t("wp0_alert")}</span>
+      ${ro?"":`<button class="btn" data-action="restore">${t("restore_btn",{wp:S.default_writeback_percent})}</button>`}</div>`;
+  }
+  if(d.state==="inconsistent") alert += `<div class="alert crit"><span>${t("inconsistent_alert")}</span></div>`;
+
+  let flush;
+  if(running){
+    const start = job.start_bytes||0, cur = d.dirty_bytes ?? job.last_bytes ?? 0;
+    const pct = start>0 ? Math.min(100,Math.max(0,(1-cur/start)*100)) : 100;
+    const el = S.time - job.started, done = start - cur;
+    const eta = done>0 && el>10 ? cur/(done/el) : null;
+    const why = job.origin && job.origin!=="manual" ? ` <span class="badge pri">${esc(originLabel(job.origin))}</span>` : "";
+    const then = q.enabled && q.in_window ? t("then_pause") : t("then_restore",{wp:job.restore});
+    flush = `<div class="flushrow"><div><b>${t("flushing")}</b>${why} <span class="muted">${t("remaining",{cur:fmtBytes(cur),start:fmtBytes(start)})}</span></div>
+      ${ro?"":`<button class="btn danger" data-action="cancel">${t("cancel")}</button>`}</div>
+      <div class="progress" role="progressbar" aria-valuenow="${pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct.toFixed(1)}%"></i></div>
+      <div class="small">${fmtPct(pct.toFixed(0))} · ${t("since",{d:fmtDur(el)})} · ${t("rate",{r:fmtRate(d.writeback_rate)})}${eta?" · "+t("eta",{d:fmtDur(eta)}):""} · ${then}</div>`;
+  }else{
+    let last = "";
+    if(job){
+      const lbl = t({done:"last_done",cancelled:"last_cancelled",error:"last_error"}[job.status]);
+      const why = job.origin && job.origin!=="manual" ? ` (${esc(originLabel(job.origin)).toLowerCase()})` : "";
+      const after = job.then==="pause" ? t("last_pause") : t("last_restore",{wp:job.restore});
+      last = `<div class="small" style="margin-top:8px">${t("last_line",{lbl,why,t:fmtTime(job.ended),d:fmtDur(job.ended-job.started)})}${job.error?" — "+esc(job.error):after}.</div>`;
+    }
+    const nothing = !d.dirty_bytes;
+    flush = `<div class="flushrow"><div><b>${nothing?t("nothing"):t("dirty_line",{size:fmtBytes(d.dirty_bytes)})}</b>
+      <div class="small">${paused ? t("flush_help_pause") : t("flush_help")}</div></div>
+      ${ro?`<span class="badge warn">${t("read_only")}</span>`:`<button class="btn primary" data-action="flush" ${nothing?"disabled":""}>${t("flush_btn")}</button>`}</div>${last}`;
+  }
+
+  const row = (lbl,x) => `<tr><td>${lbl}</td><td>${fmtPct(x.cache_hit_ratio)}</td><td>${fmtN(x.cache_hits)}</td><td>${fmtN(x.cache_misses)}</td><td>${fmtN(x.cache_bypass_hits)}</td><td>${fmtN(x.cache_bypass_misses)}</td><td>${x.bypassed?fmtBytes(parseSize(x.bypassed)):"—"}</td></tr>`;
+  const wpVal = paused ? S.schedule.paused[d.name] : (d.writeback_percent||S.default_writeback_percent);
+
+  $("#content").innerHTML = `
+    <div class="head"><div><h2>${esc(d.name)}${d.label?` · ${esc(d.label)}`:""}</h2>
+      <p>${d.backing?`${t("disks")} <b>${esc(d.backing)}</b> (${fmtDisk(d.backing_size)})`:`${t("disks")} —`} &nbsp;⟵&nbsp; ${d.cache_dev?`${t("cache")} <b>${esc(d.cache_dev)}</b> (${fmtDisk(d.cache_size)})`:`${t("cache")} —`}</p></div>
+      ${status(d.state)}</div>
+    ${alert}
+    <div class="tiles">
+      <div class="tile"><div class="k">${t("t_dirty")}</div><div class="v">${fmtBytes(d.dirty_bytes)}</div><div class="s">dirty_data</div></div>
+      <div class="tile"><div class="k">${t("t_hit5")}</div><div class="v">${fmtPct(s5.cache_hit_ratio)}</div><div class="s">${t("t_hit_sub",{h:fmtPct(sh.cache_hit_ratio),d:fmtPct(sd.cache_hit_ratio)})}</div></div>
+      <div class="tile"><div class="k">${t("t_hittot")}</div><div class="v">${fmtPct(stt.cache_hit_ratio)}</div><div class="s">${t("t_hits",{n:fmtN(stt.cache_hits)})}</div></div>
+      <div class="tile"><div class="k">${t("t_rate")}</div><div class="v">${fmtRate(d.writeback_rate)}</div><div class="s">writeback_rate</div></div>
+      <div class="tile"><div class="k">writeback_percent</div><div class="v">${fmtPct(d.writeback_percent)}</div><div class="s">${t("t_wp_sub")}</div></div>
+      <div class="tile"><div class="k">${t("t_avail")}</div><div class="v">${fmtPct(d.cache_available_percent)}</div><div class="s">cache_available_percent</div></div>
+    </div>
+    <div class="card"><header><h4>${t("c_flush")}</h4></header><div class="body">${flush}</div></div>
+    <div class="card"><header><h4>${t("c_chart")}</h4><span class="small">${t("c_chart_sub")}</span></header>
+      <div class="body"><div class="chart" id="chart"></div></div></div>
+    <div class="card"><header><h4>${t("c_stats")}</h4><span class="small">${t("c_stats_sub")}</span></header>
+      <div class="body" style="overflow-x:auto"><table>
+        <thead><tr><th>${t("th_period")}</th><th>${t("th_ratio")}</th><th>${t("th_hits")}</th><th>${t("th_misses")}</th><th>${t("th_bhits")}</th><th>${t("th_bmisses")}</th><th>${t("th_bypassed")}</th></tr></thead>
+        <tbody>${row(t("p_5m"),s5)}${row(t("p_1h"),sh)}${row(t("p_24h"),sd)}${row(t("p_total"),stt)}</tbody></table></div></div>
+    <div class="card"><header><h4>${t("sys_title")}</h4><button class="btn" data-dev="${DOC}">${t("nav_docs")}</button></header><div class="body">${sysRows(S.system, d.name)}</div></div>
+    <div class="card"><header><h4>${t("c_params")}</h4></header><div class="body"><div class="kv">
+      <div><span>${t("k_mode")}</span><span>${esc(modeLabel(d.cache_mode))}</span></div>
+      <div><span>${t("k_running")}</span><span>${d.writeback_running==="1"?t("yes"):d.writeback_running==="0"?t("no"):"—"}</span></div>
+      <div><span>${t("k_seq")}</span><span>${d.sequential_cutoff?fmtBytes(parseSize(d.sequential_cutoff)):"—"}</span></div>
+      <div><span>${t("k_size")}</span><span>${fmtDisk(d.size)}</span></div>
+      <div><span>writeback_percent</span><span>${ro||running?fmtPct(d.writeback_percent):`<input type="number" min="1" max="40" id="wpInput" value="${wpVal}"> <button class="btn" data-action="setwp">${t("apply")}</button>`}</span></div>
+    </div>${paused?`<p class="small" style="margin:12px 0 0">${t("wp_paused_note")}</p>`:""}
+    <p class="small" style="margin:12px 0 0">${t("wp_help")}</p>
+    <p class="small" style="margin:12px 0 0">${t("reboot_note")}</p></div></div>`;
+  drawChart(S.history[d.name]||[]);
+}
+
+function drawChart(hist){
+  const el = $("#chart"); if(!el) return;
+  const pts = hist.filter(p=>p[1]!=null);
+  if(pts.length<2){ el.innerHTML = `<div class="empty" style="padding:70px 0">${t("collecting")}</div>`; return; }
+  const W = el.clientWidth, H = el.clientHeight, L=64, R=12, T=10, B=24;
+  const t0 = pts[0][0], t1 = pts[pts.length-1][0];
+  const max = Math.max(...pts.map(p=>p[1]), 1) * 1.1;
+  const x = v => L + (v-t0)/Math.max(1,t1-t0)*(W-L-R), y = v => T + (1-v/max)*(H-T-B);
+  const grid = [0,.5,1].map(f=>{ const v=max*f, yy=y(v).toFixed(1); return `<line class="grid" x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}"/><text class="axis" x="${L-8}" y="${+yy+4}" text-anchor="end">${fmtBytes(v)}</text>`; }).join("");
+  const path = pts.map((p,i)=>(i?"L":"M")+x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)).join("");
+  const area = path + `L${x(t1).toFixed(1)},${y(0)}L${x(t0).toFixed(1)},${y(0)}Z`;
+  const ax = `<text class="axis" x="${L}" y="${H-6}">${fmtTime(t0)}</text><text class="axis" x="${W-R}" y="${H-6}" text-anchor="end">${fmtTime(t1)}</text>`;
+  let hov = "", tip = "";
+  if(hoverX!=null){
+    const tt = t0 + (hoverX-L)/(W-L-R)*(t1-t0);
+    const p = pts.reduce((a,b)=>Math.abs(b[0]-tt)<Math.abs(a[0]-tt)?b:a);
+    const px = x(p[0]), py = y(p[1]);
+    hov = `<line class="cross" x1="${px}" x2="${px}" y1="${T}" y2="${H-B}"/><circle class="dot" cx="${px}" cy="${py}" r="5"/>`;
+    tip = `<div class="tip" style="left:${px}px;top:${py}px"><b>${fmtBytes(p[1])}</b>${new Date(p[0]*1000).toLocaleTimeString(t("locale"))}</div>`;
+  }
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${t("chart_label")}">${grid}<path class="area" d="${area}"/><path class="line" d="${path}"/>${ax}${hov}</svg>${tip}`;
+}
+
+document.addEventListener("mousemove", e=>{
+  const el = $("#chart"); if(!el || !S) return;
+  const r = el.getBoundingClientRect();
+  const inside = e.clientX>=r.left && e.clientX<=r.right && e.clientY>=r.top && e.clientY<=r.bottom;
+  const nx = inside ? Math.max(64, Math.min(r.width-12, e.clientX-r.left)) : null;
+  if(nx!==hoverX){ hoverX = nx; const d=(S.devices||[]).find(d=>d.name===current); if(d) drawChart(S.history[d.name]||[]); }
+});
+window.addEventListener("resize", ()=>S && render());
+
+function openModal(title, html, okLabel, action){
+  $("#mTitle").textContent = title; $("#mBody").innerHTML = html; $("#mOk").textContent = okLabel;
+  modalAction = action; $("#modal").classList.add("open"); $("#mOk").focus();
+}
+function closeModal(){ $("#modal").classList.remove("open"); modalAction = null; }
+$("#mOk").addEventListener("click", ()=>{ const a = modalAction; closeModal(); a && a(); });
+document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeModal(); });
+
+document.addEventListener("click", e=>{
+  const lb = e.target.closest("[data-lang]");
+  if(lb){ setLang(lb.dataset.lang); applyStatic(); if(S){ setConn(true); render(); } refresh(); return; }
+  const nav = e.target.closest("[data-dev]");
+  if(nav){ current = nav.dataset.dev; localStorage.setItem("bcm.dev", current); hoverX=null; render(); return; }
+  const b = e.target.closest("[data-action]"); if(!b) return;
+  const d = (S.devices||[]).find(d=>d.name===current);
+  const q = S.schedule || {};
+  switch(b.dataset.action){
+    case "modal-close": closeModal(); break;
+    case "copy": {
+      const x = b.parentElement.querySelector("pre").textContent;
+      copyText(x).then(ok=>{ b.textContent = ok ? t("copied") : t("copy_fail"); setTimeout(()=>b.textContent=t("copy"), 1500); });
+      break;
+    }
+    case "logout":
+      fetch("api/logout",{method:"POST",headers:HDR(),body:"{}"}).finally(()=>location.replace("login"));
+      break;
+    case "flush": {
+      const restore = d.writeback_percent>0 ? d.writeback_percent : S.default_writeback_percent;
+      const after = q.enabled && q.in_window ? t("m_after_pause") : t("m_after_restore",{wp: isPaused(d.name)?q.paused[d.name]:restore});
+      openModal(t("m_flush_title",{dev:d.name}),
+        `<p>${t("m_flush_1",{size:fmtBytes(d.dirty_bytes)})}</p><p>${t("m_flush_2",{after})}</p>`,
+        t("flush_btn"), ()=>act("api/flush",{device:d.name}));
+      break;
+    }
+    case "cancel":
+      openModal(t("m_cancel_title"), `<p>${q.enabled&&q.in_window ? t("m_cancel_pause") : t("m_cancel_restore",{wp:S.jobs[d.name].restore})}</p>`,
+        t("m_cancel_btn"), ()=>act("api/cancel",{device:d.name}));
+      break;
+    case "restore": act("api/writeback",{device:d.name,value:S.default_writeback_percent}); break;
+    case "setwp": {
+      const v = parseInt($("#wpInput").value,10);
+      if(!(v>=1 && v<=40)){ toast(t("wp_range"),"crit"); break; }
+      act("api/writeback",{device:d.name,value:v}); break;
+    }
+  }
+});
+
+applyStatic(); setConn(true);
+refresh(); setInterval(()=>{ if(!document.activeElement || document.activeElement.id!=="wpInput") refresh(); }, 3000);
+</script>
+</body>
+</html>

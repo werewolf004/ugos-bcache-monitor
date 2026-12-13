@@ -1,0 +1,7 @@
+# Runtime data: hashed password, sessions, quiet hours settings. Never commit it.
+data/
+*.tmp
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

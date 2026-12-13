@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bcache monitor</title>
+<style>
+:root{
+  --bg:#e9edf3; --win:#ffffff; --line:#e3e7ee; --text:#1c2333; --text2:#576173; --text3:#8b94a3;
+  --pri:#2f6bff; --pri-h:#1d57e8; --pri-soft:#e9f0ff; --crit:#c93434; --crit-soft:#fce8e8;
+  --shadow:0 10px 40px rgba(25,35,60,.12);
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#111419; --win:#1b1f26; --line:#2a303a; --text:#e7eaf0; --text2:#a6aebb; --text3:#788292;
+    --pri:#5b8cff; --pri-h:#7aa2ff; --pri-soft:#22304d; --crit:#f07272; --crit-soft:#3b1f23; --shadow:0 10px 40px rgba(0,0,0,.45); }
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.45 "Inter","PingFang SC","Segoe UI",system-ui,sans-serif;
+  display:flex;align-items:center;justify-content:center;padding:24px}
+.card{background:var(--win);border-radius:14px;box-shadow:var(--shadow);width:min(380px,100%);padding:32px 30px 28px}
+.brand{display:flex;flex-direction:column;align-items:center;gap:12px;margin-bottom:26px}
+.appicon{width:52px;height:52px;border-radius:14px;background:linear-gradient(135deg,#4f86ff,#2a5ce0);display:grid;place-items:center}
+.appicon svg{width:28px;height:28px}
+h1{font-size:19px;font-weight:600;margin:0}
+.brand p{margin:-6px 0 0;color:var(--text2)}
+form{display:flex;flex-direction:column;gap:14px}
+label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--text2)}
+input[type=text],input[type=password]{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
+input:focus{outline:2px solid var(--pri-soft);border-color:var(--pri)}
+.remember{flex-direction:row;align-items:center;gap:8px;color:var(--text2);cursor:pointer}
+.remember input{width:16px;height:16px;accent-color:var(--pri)}
+button{margin-top:4px;padding:10px;border:0;border-radius:8px;background:var(--pri);color:#fff;font:inherit;font-weight:500;cursor:pointer}
+button:hover{background:var(--pri-h)}
+button:disabled{opacity:.6;cursor:wait}
+.err{display:none;padding:9px 12px;border-radius:8px;background:var(--crit-soft);color:var(--crit);font-size:13px}
+.err.show{display:block}
+.langs{display:flex;justify-content:center;gap:4px;margin-top:18px}
+.langs button{all:unset;cursor:pointer;font-size:12px;padding:2px 8px;border-radius:6px;color:var(--text3)}
+.langs button.on{background:var(--pri-soft);color:var(--pri);font-weight:600}
+</style>
+<script src="i18n.js"></script>
+</head>
+<body>
+<main class="card">
+  <div class="brand">
+    <div class="appicon"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div>
+    <h1 data-t="app_title"></h1>
+    <p data-t="login_sub"></p>
+  </div>
+  <form id="login" method="post" action="api/login" autocomplete="on">
+    <div class="err" id="err" role="alert"></div>
+    <label for="username"><span data-t="login_user"></span>
+      <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+    </label>
+    <label for="password"><span data-t="login_pw"></span>
+      <input type="password" id="password" name="password" autocomplete="current-password" required>
+    </label>
+    <label class="remember"><input type="checkbox" id="remember" name="remember"> <span data-t="login_remember"></span></label>
+    <button type="submit" id="submit" data-t="login_btn"></button>
+  </form>
+  <div id="langBox"></div>
+</main>
+<script>
+const form = document.getElementById("login"), err = document.getElementById("err"), btn = document.getElementById("submit");
+function applyLang(){
+  document.title = t("login_title");
+  document.querySelectorAll("[data-t]").forEach(el => el.textContent = t(el.dataset.t));
+  document.getElementById("langBox").innerHTML = langSwitch();
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-lang]"); if(b){ setLang(b.dataset.lang); applyLang(); } });
+applyLang();
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  err.classList.remove("show"); btn.disabled = true;
+  try{
+    const r = await fetch("api/login", {method:"POST", headers:{"Content-Type":"application/json","X-BCM":"1","X-BCM-Lang":LANG},
+      body: JSON.stringify({username: form.username.value, password: form.password.value, remember: form.remember.checked})});
+    const j = await r.json().catch(()=>({}));
+    if(r.ok){ location.replace("./"); return; }
+    err.textContent = j.error || t("err_status", {s: r.status});
+  }catch(x){ err.textContent = t("server_down"); }
+  err.classList.add("show"); btn.disabled = false; form.password.select();
+});
+</script>
+</body>
+</html>

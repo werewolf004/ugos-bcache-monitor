@@ -1,0 +1,27 @@
+services:
+  bcache-monitor:
+    # No build needed: the official Python image runs the code mounted from this folder.
+    image: python:3.12-alpine
+    container_name: bcache-monitor
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python", "app.py"]
+    volumes:
+      - ./app.py:/app/app.py:ro
+      - ./static:/app/static:ro
+      - ./data:/data                     # hashed password, sessions, quiet hours settings
+    ports:
+      - "8090:8090"
+    # Required to write to /sys (flush, writeback_percent, quiet hours).
+    # Read-only version: remove "privileged" and set BCM_READ_ONLY to "1".
+    privileged: true
+    # Lets the container read the host's mounts, services and time zone (noatime check, quiet hours clock).
+    pid: host
+    environment:
+      BCM_PASSWORD: "change-me"          # INITIAL password for user "admin": change it in the UI (Security)
+      BCM_USER: "admin"
+      BCM_READ_ONLY: "0"
+      BCM_DEFAULT_WRITEBACK_PERCENT: "10"
+      BCM_FLUSH_DONE: "16M"              # a flush is considered finished below this amount of dirty data
+      PYTHONUNBUFFERED: "1"
+      TZ: "Europe/Paris"                 # your time zone (used by quiet hours)

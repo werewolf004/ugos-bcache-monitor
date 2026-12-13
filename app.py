@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""bcache monitor - a small web UI to watch and flush the SSD cache (bcache) of a UGREEN NAS (UGOS Pro).
+
+No dependencies: Python standard library only. User interface in English and French.
+
+Environment variables:
+  BCM_PORT                       HTTP port (8090)
+  BCM_SYS_ROOT                   sysfs root (/sys)
+  BCM_READ_ONLY=1                disable every action (flush, settings, quiet hours)
+  BCM_USER / BCM_PASSWORD        INITIAL user / password. Once the password is changed in the UI,
+                                 /data/credentials.json (hashed) takes precedence.
+                                 Without both, a password is generated and printed in the logs.
+  BCM_DATA                       persistent data folder (/data)
+  BCM_DEFAULT_WRITEBACK_PERCENT  value restored when the current one is already 0 (10)
+  BCM_FLUSH_DONE                 a flush is considered finished below this dirty_data size (16M: new writes
+                                 keep arriving, the cache is almost never exactly empty)
+  BCM_HOST_PROC                  host /proc entry used with "pid: host" (/proc/1)
+  BCM_DEMO=1                     simulate two bcache devices (to try it without a NAS)
+
+Quiet hours (set in the UI, stored in /data/schedule.json): during the window, writeback from the SSD to
+the hard drives is paused (writeback_running=0) after a fast flush, so the drives stop seeking every few
+seconds; immediate flush if dirty data reaches a safety threshold; flush then back to normal at the end.
+"""
+import base64
+import collections
+import hashlib
+import hmac
+import json
+import os
+import random
+import re
+import secrets
+import tempfile
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "1.0.0"
+UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+
+
+def parse_size(s):
+    """Convert a bcache size ('12.3G', '512', '4.0k') to bytes."""
+    m = re.match(r"^\s*(-?[\d.]+)\s*([kKMGTP]?)", s or "")
+    if not m:
+        return None
+    unit = "k" if m.group(2) == "K" else m.group(2)
+    return int(float(m.group(1)) * UNITS[unit])
+
+
+def hprint(n):
+    """Inverse of parse_size, in bcache format."""
+    for u in ("P", "T", "G", "M", "k"):
+        if n >= UNITS[u]:
+            return f"{n / UNITS[u]:.1f}{u}"
+    return str(int(n))
+
+
+PORT = int(os.environ.get("BCM_PORT", "8090"))
+DEMO = os.environ.get("BCM_DEMO", "0") == "1"
+READ_ONLY = os.environ.get("BCM_READ_ONLY", "0") == "1"
+USER = os.environ.get("BCM_USER", "admin")
+PASSWORD = os.environ.get("BCM_PASSWORD", "")
+DEFAULT_WP = int(os.environ.get("BCM_DEFAULT_WRITEBACK_PERCENT", "10"))
+MAX_WP = 40  # the kernel clamps writeback_percent to bch_cutoff_writeback (40 by default)
+DONE_BYTES = parse_size(os.environ.get("BCM_FLUSH_DONE", "16M")) or 0
+SAMPLE_SECONDS = 5
+HISTORY_POINTS = 360  # 30 min at 5 s
+STATIC = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {"/i18n.js": "application/javascript; charset=utf-8"}
+STATS = ["stats_five_minute", "stats_hour", "stats_day", "stats_total"]
+STAT_KEYS = ["cache_hits", "cache_misses", "cache_hit_ratio", "cache_bypass_hits", "cache_bypass_misses"]
+DEV_RE = re.compile(r"^bcache\d+$")
+
+SYS_ROOT = Path(os.environ.get("BCM_SYS_ROOT", "/sys"))
+
+
+# ---------------------------------------------------------------- messages (fr / en)
+MSG = {
+    "read_only": ("Mode lecture seule (BCM_READ_ONLY=1).", "Read-only mode (BCM_READ_ONLY=1)."),
+    "write_failed": ("Écriture impossible dans {attr} ({err}). Le conteneur doit être lancé en mode privilégié.",
+                     "Cannot write {attr} ({err}). The container must run in privileged mode."),
+    "flush_running": ("Un vidage est déjà en cours sur ce volume.", "A flush is already running on this device."),
+    "no_flush": ("Aucun vidage en cours sur ce volume.", "No flush is running on this device."),
+    "wp_range": ("writeback_percent doit être un entier entre 1 et {max} (limite du noyau).",
+                 "writeback_percent must be an integer between 1 and {max} (kernel limit)."),
+    "cancel_first": ("Annulez d'abord le vidage en cours.", "Cancel the running flush first."),
+    "too_many_fails": ("Trop d'échecs de connexion, réessayez dans 5 minutes.",
+                       "Too many failed sign-ins, try again in 5 minutes."),
+    "session_expired": ("Session expirée, reconnectez-vous.", "Session expired, please sign in again."),
+    "bad_login": ("Identifiant ou mot de passe incorrect.", "Wrong username or password."),
+    "csrf": ("En-tête X-BCM manquant.", "Missing X-BCM header."),
+    "bad_json": ("JSON invalide.", "Invalid JSON."),
+    "bad_request": ("Requête invalide.", "Invalid request."),
+    "not_found": ("Introuvable.", "Not found."),
+    "unknown_device": ("Volume bcache inconnu.", "Unknown bcache device."),
+    "auth_disabled": ("Authentification désactivée (mode démo sans mot de passe).",
+                      "Authentication is disabled (demo mode without a password)."),
+    "wrong_current": ("Mot de passe actuel incorrect.", "Current password is wrong."),
+    "pw_too_short": ("Le nouveau mot de passe doit faire au moins {n} caractères.",
+                     "The new password must be at least {n} characters long."),
+    "pw_same": ("Le nouveau mot de passe doit être différent de l'actuel.",
+                "The new password must differ from the current one."),
+    "data_not_writable": ("Impossible d'écrire dans /data : ajoutez le volume /data au conteneur.",
+                          "Cannot write to /data: add the /data volume to the container."),
+    "pw_changed": ("Mot de passe modifié. Les autres sessions ont été déconnectées.",
+                   "Password changed. Other sessions have been signed out."),
+    "bad_time": ("Heure invalide : format HH:MM attendu.", "Invalid time: HH:MM expected."),
+    "bad_threshold": ("Le seuil de sécurité doit être un entier entre 1 et 10000 Go.",
+                      "The safety threshold must be an integer between 1 and 10000 GB."),
+    "same_times": ("L'heure de début et l'heure de fin doivent être différentes.",
+                   "Start and end times must be different."),
+    "sched_ro": ("Mode lecture seule (BCM_READ_ONLY=1) : la plage silencieuse est indisponible.",
+                 "Read-only mode (BCM_READ_ONLY=1): quiet hours are unavailable."),
+    "sched_on": ("Plage silencieuse activée : {start} → {end}.", "Quiet hours enabled: {start} → {end}."),
+    "sched_off": ("Plage silencieuse désactivée.", "Quiet hours disabled."),
+    "flush_started": ("Vidage lancé sur {dev} (restauration à {wp} % à la fin).",
+                      "Flush started on {dev} (writeback_percent back to {wp}% when done)."),
+    "flush_started_pause": ("Vidage lancé sur {dev} (puis pause : plage silencieuse).",
+                            "Flush started on {dev} (then paused: quiet hours)."),
+    "cancel_pause": ("Vidage annulé, recopie en pause (plage silencieuse).",
+                     "Flush cancelled, writeback paused (quiet hours)."),
+    "cancel_restore": ("Vidage annulé, writeback_percent remis à {wp}.",
+                       "Flush cancelled, writeback_percent back to {wp}."),
+    "wp_set": ("writeback_percent réglé à {v} sur {dev}.", "writeback_percent set to {v} on {dev}."),
+    "wp_later": ("writeback_percent {v} sera appliqué à la fin de la plage silencieuse.",
+                 "writeback_percent {v} will be applied at the end of quiet hours."),
+    # quiet hours log
+    "orig_manual": ("Vidage manuel", "Manual flush"),
+    "orig_schedule_start": ("Début de la plage silencieuse", "Quiet hours start"),
+    "orig_schedule_end": ("Fin de la plage silencieuse", "Quiet hours end"),
+    "orig_safety": ("Seuil de sécurité atteint", "Safety threshold reached"),
+    "orig_schedule_off": ("Plage silencieuse désactivée", "Quiet hours disabled"),
+    "ev_flush_start": ("{origin} : vidage lancé ({size} en attente).", "{origin}: flush started ({size} dirty)."),
+    "ev_done_pause": ("Cache vidé en {s} s ; recopie en pause jusqu'à {end}.",
+                      "Cache flushed in {s} s; writeback paused until {end}."),
+    "ev_done_normal": ("Cache vidé en {s} s ; fonctionnement normal (writeback_percent {wp} %).",
+                       "Cache flushed in {s} s; back to normal (writeback_percent {wp}%)."),
+    "ev_sched_err": ("Plage silencieuse : action impossible ({err}). Nouvel essai dans 5 min.",
+                     "Quiet hours: action failed ({err}). Retrying in 5 min."),
+    "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb} Go).",
+                    "Quiet hours enabled ({start} → {end}, threshold {gb} GB)."),
+    "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb} Go).",
+                     "Quiet hours disabled ({start} → {end}, threshold {gb} GB)."),
+}
+
+
+def tr(lang, key, kw=None):
+    """Translate a message. Values given as {"$k": key, "$kw": {...}} are translated too (nested messages)."""
+    fr, en = MSG[key]
+    args = {}
+    for k, v in (kw or {}).items():
+        args[k] = tr(lang, v["$k"], v.get("$kw")) if isinstance(v, dict) and "$k" in v else v
+    return (fr if lang == "fr" else en).format(**args)
+
+
+class AppError(Exception):
+    """Error shown to the user: a message key, its parameters and an HTTP status."""
+
+    def __init__(self, key, status=409, **kw):
+        super().__init__(MSG[key][1].format(**kw))
+        self.key, self.kw, self.status = key, kw, status
+
+    def ref(self):
+        return {"$k": self.key, "$kw": self.kw}
+
+
+def rd(p):
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return None
+
+
+def to_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def bracket(v):
+    """'writethrough [writeback] writearound none' -> 'writeback'."""
+    if not v:
+        return v
+    m = re.search(r"\[([\w-]+)\]", v)
+    return m.group(1) if m else v
+
+
+def bdir(name):
+    return SYS_ROOT / "block" / name / "bcache"
+
+
+def list_devices():
+    base = SYS_ROOT / "block"
+    if not base.is_dir():
+        return []
+    names = [p.name for p in base.iterdir() if DEV_RE.match(p.name) and (p / "bcache").is_dir()]
+    return sorted(names, key=lambda n: int(n[6:]))
+
+
+def block_size(d):
+    s = rd(d / "size")
+    return int(s) * 512 if s and s.isdigit() else None
+
+
+def device_info(name):
+    b = bdir(name)
+    info = {"name": name, "size": block_size(SYS_ROOT / "block" / name),
+            "backing": None, "backing_size": None, "cache_dev": None, "cache_size": None,
+            "cache_available_percent": None}
+    try:
+        backing = b.resolve().parent
+        if backing.name != name:
+            info["backing"], info["backing_size"] = backing.name, block_size(backing)
+        cache = b / "cache"
+        if cache.exists():
+            cs = cache.resolve()
+            info["cache_available_percent"] = to_int(rd(cs / "cache_available_percent"))
+            c0 = cs / "cache0"
+            if c0.exists():
+                cd = c0.resolve().parent
+                info["cache_dev"], info["cache_size"] = cd.name, block_size(cd)
+    except OSError:
+        pass
+    if DEMO and SIM:
+        info.update(SIM.meta[name])
+    return info
+
+
+def read_device(name):
+    b = bdir(name)
+    d = device_info(name)
+    mode_raw = rd(b / "cache_mode")
+    dirty_raw = rd(b / "dirty_data")
+    d.update(
+        state=rd(b / "state"),
+        cache_mode=bracket(mode_raw),
+        dirty_raw=dirty_raw,
+        dirty_bytes=parse_size(dirty_raw),
+        writeback_percent=to_int(rd(b / "writeback_percent")),
+        writeback_rate=rd(b / "writeback_rate"),
+        writeback_running=rd(b / "writeback_running"),
+        sequential_cutoff=rd(b / "sequential_cutoff"),
+        label=rd(b / "label"),
+    )
+    stats = {}
+    for s in STATS:
+        sd = b / s
+        row = {k: to_int(rd(sd / k)) for k in STAT_KEYS}
+        row["bypassed"] = rd(sd / "bypassed")
+        stats[s] = row
+    d["stats"] = stats
+    return d
+
+
+# ---------------------------------------------------------------- host system state
+# With "pid: host", /proc/1 is the host's init: its mounts and files are readable from there.
+HOST_PROC = Path(os.environ.get("BCM_HOST_PROC", "/proc/1"))
+NOATIME_UNIT = "volume1-noatime.service"
+
+
+def atime_mode(opts):
+    for o in ("noatime", "strictatime", "relatime"):
+        if o in opts:
+            return o
+    return "relatime"  # kernel default
+
+
+def host_system():
+    if DEMO and SIM:
+        return SIM.system()
+    res = {"visible": False, "mounts": [], "noatime_service": None, "md_bitmaps": [], "error": None}
+    for tb in sorted((SYS_ROOT / "block").glob("md*/md/bitmap/time_base")):
+        res["md_bitmaps"].append({"md": tb.parts[-4], "time_base": rd(tb)})
+    try:
+        lines = (HOST_PROC / "mounts").read_text().splitlines()
+    except OSError as e:
+        res["error"] = e.strerror
+        return res
+    for line in lines:
+        f = line.split()
+        if len(f) >= 4 and re.match(r"^/dev/bcache\d+$", f[0]):
+            opts = f[3].split(",")
+            res["mounts"].append({"device": f[0][5:], "mountpoint": f[1].replace("\\040", " "),
+                                  "fstype": f[2], "atime": atime_mode(opts), "options": f[3]})
+    res["visible"] = bool(res["mounts"])
+    if res["visible"]:
+        etc = HOST_PROC / "root" / "etc" / "systemd" / "system"
+        try:
+            res["noatime_service"] = {
+                "installed": (etc / NOATIME_UNIT).is_file(),
+                # absolute symlink: test the link itself, not its target (which is not in our namespace)
+                "enabled": (etc / "multi-user.target.wants" / NOATIME_UNIT).is_symlink(),
+            }
+        except OSError:
+            pass
+    return res
+
+
+def write_attr(name, attr, value):
+    if READ_ONLY:
+        raise AppError("read_only")
+    try:
+        (bdir(name) / attr).write_text(f"{value}\n")
+    except OSError as e:
+        raise AppError("write_failed", attr=attr, err=e.strerror) from e
+
+
+# ---------------------------------------------------------------- flush and quiet hours
+LOCK = threading.Lock()
+JOBS = {}
+HISTORY = {}
+PAUSE_RESTORE = {}  # device paused by quiet hours -> writeback_percent to restore at the end
+EVENTS = collections.deque(maxlen=40)
+SCHED_RETRY = {}  # device -> time of the last failure (wait 5 min before retrying)
+
+
+def log_event(name, key, **kw):
+    EVENTS.append([time.time(), name, key, kw])
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {name}: {tr('en', key, kw)}", flush=True)
+
+
+def _start_flush(name, origin):
+    """Call with LOCK. A flush also restarts writeback if quiet hours had stopped it."""
+    job = JOBS.get(name)
+    if job and job["status"] == "running":
+        raise AppError("flush_running")
+    d = read_device(name)
+    wp = d["writeback_percent"]
+    restore = wp if wp and wp > 0 else PAUSE_RESTORE.get(name, DEFAULT_WP)
+    write_attr(name, "writeback_percent", 0)
+    if d["writeback_running"] == "0":
+        write_attr(name, "writeback_running", 1)
+    PAUSE_RESTORE.pop(name, None)
+    JOBS[name] = {"status": "running", "started": time.time(), "ended": None, "origin": origin,
+                  "start_bytes": d["dirty_bytes"] or 0, "last_bytes": d["dirty_bytes"] or 0,
+                  "restore": restore, "error": None, "then": None}
+    if origin != "manual":
+        log_event(name, "ev_flush_start", origin={"$k": "orig_" + origin}, size=hprint(d["dirty_bytes"] or 0))
+    return restore
+
+
+def _settle(name, job):
+    """End (or cancellation) of a flush, with LOCK: pause during quiet hours, otherwise back to normal.
+    While paused, writeback_percent stays at 0: bcache then drains within seconds the batch of keys it
+    already holds in memory (at 10 % it would trickle them for tens of minutes - the seeking noise)."""
+    if SCHED.wants_pause():
+        write_attr(name, "writeback_running", 0)
+        PAUSE_RESTORE[name] = job["restore"]
+        job["then"] = "pause"
+    else:
+        write_attr(name, "writeback_percent", job["restore"])
+        job["then"] = "normal"
+
+
+def start_flush(name, origin="manual"):
+    with LOCK:
+        return _start_flush(name, origin)
+
+
+def cancel_flush(name):
+    with LOCK:
+        job = JOBS.get(name)
+        if not job or job["status"] != "running":
+            raise AppError("no_flush")
+        _settle(name, job)
+        job.update(status="cancelled", ended=time.time())
+        return dict(job)
+
+
+def set_writeback(name, value):
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_WP:
+        raise AppError("wp_range", max=MAX_WP)
+    with LOCK:
+        job = JOBS.get(name)
+        if job and job["status"] == "running":
+            raise AppError("cancel_first")
+        if name in PAUSE_RESTORE:  # paused: applied at the end of quiet hours
+            PAUSE_RESTORE[name] = value
+            return "later"
+        write_attr(name, "writeback_percent", value)
+        return "now"
+
+
+def schedule_tick(name, d, now):
+    """Quiet hours, called every 5 s with LOCK. The state is read back from /sys every time, so after a
+    restart of the container (or of the NAS) the schedule puts itself back in the right state."""
+    job = JOBS.get(name)
+    if job and job["status"] == "running":
+        return
+    if now - SCHED_RETRY.get(name, 0) < 300:
+        return
+    paused = d["writeback_running"] == "0"
+    cfg = SCHED.cfg
+    try:
+        if not cfg["enabled"]:
+            if paused and name in PAUSE_RESTORE:
+                _start_flush(name, "schedule_off")
+        elif SCHED.in_window():
+            if paused and name not in PAUSE_RESTORE:  # pause found again after a container restart
+                wp = d["writeback_percent"]
+                PAUSE_RESTORE[name] = wp if wp and wp > 0 else DEFAULT_WP
+            if not paused:
+                _start_flush(name, "schedule_start")
+            elif d["dirty_bytes"] is not None and d["dirty_bytes"] >= cfg["max_dirty_gb"] * UNITS["G"]:
+                _start_flush(name, "safety")
+        elif paused:
+            _start_flush(name, "schedule_end")
+    except AppError as e:
+        SCHED_RETRY[name] = now
+        log_event(name, "ev_sched_err", err=e.ref())
+
+
+def monitor_loop():
+    while True:
+        now = time.time()
+        for name in list_devices():
+            try:
+                d = read_device(name)
+            except Exception:  # noqa: BLE001 - keep monitoring whatever happens
+                continue
+            hist = HISTORY.setdefault(name, [])
+            tot = d["stats"]["stats_total"]
+            hist.append([int(now), d["dirty_bytes"], tot["cache_hits"], tot["cache_misses"]])
+            del hist[:-HISTORY_POINTS]
+            with LOCK:
+                job = JOBS.get(name)
+                if job and job["status"] == "running":
+                    job["last_bytes"] = d["dirty_bytes"]
+                    done = d["state"] == "clean" or (d["dirty_bytes"] is not None and d["dirty_bytes"] <= DONE_BYTES)
+                    if done:
+                        try:
+                            _settle(name, job)
+                            job.update(status="done", ended=now)
+                            if job["origin"] != "manual" or job["then"] == "pause":
+                                dur = int(now - job["started"])
+                                if job["then"] == "pause":
+                                    log_event(name, "ev_done_pause", s=dur, end=SCHED.cfg["end"])
+                                else:
+                                    log_event(name, "ev_done_normal", s=dur, wp=job["restore"])
+                        except AppError as e:
+                            job.update(status="error", ended=now, error=e.ref())
+                            SCHED_RETRY[name] = now
+                    continue
+                schedule_tick(name, d, now)
+        time.sleep(SAMPLE_SECONDS)
+
+
+# ---------------------------------------------------------------- simulation (BCM_DEMO=1)
+class Simulator:
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="bcm-demo-"))
+        G = UNITS["G"]
+        self.meta = {
+            "bcache0": {"backing": "md0", "backing_size": 36 * 1000**4, "cache_dev": "nvme0n1p1",
+                        "cache_size": 1000**4, "cache_available_percent": 71, "size": 36 * 1000**4},
+            "bcache1": {"backing": "md1", "backing_size": 8 * 1000**4, "cache_dev": "nvme1n1p1",
+                        "cache_size": 500 * 1000**3, "cache_available_percent": 88, "size": 8 * 1000**4},
+        }
+        self.dev = {"bcache0": {"dirty": 37.4 * G, "hits": 18_420_331, "misses": 2_903_117, "cap": 60 * G},
+                    "bcache1": {"dirty": 0.0, "hits": 1_204_552, "misses": 611_090, "cap": 4 * G}}
+        for name in self.dev:
+            b = self.root / "block" / name / "bcache"
+            for s in STATS:
+                (b / s).mkdir(parents=True)
+            self.w(b, "cache_mode", "writethrough [writeback] writearound none")
+            self.w(b, "writeback_percent", "10")
+            self.w(b, "writeback_running", "1")
+            self.w(b, "sequential_cutoff", "4.0M")
+            self.w(b, "label", "")
+            self.tick(name)
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    @staticmethod
+    def w(b, f, v):
+        (b / f).write_text(f"{v}\n")
+
+    def tick(self, name):
+        b = self.root / "block" / name / "bcache"
+        s = self.dev[name]
+        wp = to_int(rd(b / "writeback_percent")) or 0
+        running = rd(b / "writeback_running") != "0"
+        if wp == 0 and running:
+            s["dirty"] = max(0.0, s["dirty"] - random.uniform(300, 420) * UNITS["M"])
+            rate = "380.0M"
+        else:
+            if name == "bcache0":
+                s["dirty"] = min(s["cap"], s["dirty"] + random.uniform(0, 60) * UNITS["M"])
+            rate = ("4.0k" if s["dirty"] else "0") if running else "0"
+        s["hits"] += random.randint(900, 2400)
+        s["misses"] += random.randint(60, 420)
+        self.w(b, "dirty_data", hprint(s["dirty"]))
+        self.w(b, "writeback_rate", rate)
+        self.w(b, "state", "dirty" if s["dirty"] > 0 else "clean")
+        tot = s["hits"] + s["misses"]
+        for st, div, jitter in (("stats_five_minute", 4000, 6), ("stats_hour", 120, 3),
+                                ("stats_day", 8, 1), ("stats_total", 1, 0)):
+            h, m = s["hits"] // div, s["misses"] // div
+            ratio = round(100 * s["hits"] / tot) + random.randint(-jitter, jitter) if tot else 0
+            vals = {"cache_hits": h, "cache_misses": m, "cache_hit_ratio": max(0, min(100, ratio)),
+                    "cache_bypass_hits": h // 40, "cache_bypass_misses": m // 9, "bypassed": hprint(h * 9000)}
+            for k, v in vals.items():
+                self.w(b / st, k, v)
+
+    @staticmethod
+    def system():
+        return {"visible": True, "error": None,
+                "mounts": [{"device": "bcache0", "mountpoint": "/volume1", "fstype": "btrfs", "atime": "noatime",
+                            "options": "rw,noatime,ssd,discard=async,space_cache=v2,subvol=/"},
+                           {"device": "bcache0", "mountpoint": "/home", "fstype": "btrfs", "atime": "relatime",
+                            "options": "rw,relatime,ssd,discard=async,space_cache=v2,subvol=/@home"}],
+                "noatime_service": {"installed": True, "enabled": True},
+                "md_bitmaps": [{"md": "md1", "time_base": "5"}, {"md": "md2", "time_base": "5"}]}
+
+    def loop(self):
+        while True:
+            time.sleep(2)
+            for name in self.dev:
+                self.tick(name)
+
+
+SIM = None
+if DEMO:
+    SIM = Simulator()
+    SYS_ROOT = SIM.root
+
+
+# ---------------------------------------------------------------- authentication
+DATA = Path(os.environ.get("BCM_DATA", str(SIM.root / "data") if DEMO else "/data"))
+CRED_FILE = DATA / "credentials.json"
+SESSIONS_FILE = DATA / "sessions.json"
+PBKDF2_ITER = 240_000
+MIN_PW_LEN = 10
+MAX_FAILS, FAIL_WINDOW = 5, 300  # 5 failures within 5 min -> blocked for 5 min
+
+
+def hash_pw(pw, salt=None, iters=PBKDF2_ITER):
+    salt = salt or os.urandom(16)
+    return {"salt": salt.hex(), "iter": iters,
+            "hash": hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, iters).hex()}
+
+
+SESSION_COOKIE = "bcm_session"
+SESSION_TTL = 12 * 3600       # browser session (sliding expiry)
+REMEMBER_TTL = 30 * 86400     # "Keep me signed in"
+
+
+class Auth:
+    """Password hashed with PBKDF2 in /data/credentials.json.
+    Priority: file > BCM_PASSWORD (initial password) > password generated on first start.
+    Sign-in through a web page + session cookie; HTTP Basic is still accepted for the API (Home Assistant)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ok_cache = set()  # hashes of Authorization headers already verified
+        self.fails = {}
+        self.sessions = self._load_sessions()
+        self.enabled = True
+        self.source = None  # "file" | "env" | "generated"
+        self.cred = None
+        if CRED_FILE.is_file():
+            self.cred, self.source = json.loads(CRED_FILE.read_text()), "file"
+        elif PASSWORD:
+            self.cred, self.source = hash_pw(PASSWORD), "env"
+        elif DEMO:
+            self.enabled = False
+        else:
+            pw = secrets.token_urlsafe(12)
+            self.cred, self.source = hash_pw(pw), "generated"
+            saved = self._save(self.cred)
+            print("=" * 64 + f"\nFirst start: generated password for '{USER}': {pw}\n"
+                  + ("It is stored (hashed) in /data. " if saved else "WARNING: /data is not writable, "
+                     "it will change on every restart. ")
+                  + "Change it in the UI (Security).\n" + "=" * 64, flush=True)
+        self.user = self.cred.get("user", USER) if self.cred else USER
+
+    def _save(self, cred):
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            tmp = CRED_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cred))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CRED_FILE)
+            return True
+        except OSError:
+            return False
+
+    def check_pw(self, pw):
+        c = self.cred
+        h = hash_pw(pw, bytes.fromhex(c["salt"]), c["iter"])["hash"]
+        return hmac.compare_digest(h, c["hash"])
+
+    def verify(self, user, pw):
+        if not isinstance(user, str) or not isinstance(pw, str) or len(pw) > 1024:
+            return False
+        ok_user = hmac.compare_digest(user.encode(), self.user.encode())
+        return self.check_pw(pw) and ok_user  # always compute the hash (constant time)
+
+    # -- brute-force protection
+    def blocked(self, ip):
+        now = time.time()
+        with self.lock:
+            f = [t for t in self.fails.get(ip, []) if now - t < FAIL_WINDOW]
+            self.fails[ip] = f
+            return len(f) >= MAX_FAILS
+
+    def record(self, ip, ok):
+        with self.lock:
+            if ok:
+                self.fails.pop(ip, None)
+            else:
+                self.fails.setdefault(ip, []).append(time.time())
+
+    # -- sessions (key = SHA-256 of the token; stored in /data so they survive a restart)
+    @staticmethod
+    def _sid(tok):
+        return hashlib.sha256(tok.encode()).hexdigest()
+
+    def _load_sessions(self):
+        try:
+            raw = json.loads(SESSIONS_FILE.read_text())
+            now = time.time()
+            return {k: {"exp": float(v["exp"]), "ttl": int(v["ttl"]), "saved": now}
+                    for k, v in raw.items() if float(v["exp"]) > now}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
+
+    def _save_sessions(self):
+        """Call with self.lock."""
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            tmp = SESSIONS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({k: {"exp": v["exp"], "ttl": v["ttl"]} for k, v in self.sessions.items()}))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, SESSIONS_FILE)
+        except OSError:
+            pass  # without /data, sessions only live in memory
+
+    def new_session(self, remember):
+        tok, ttl, now = secrets.token_urlsafe(32), (REMEMBER_TTL if remember else SESSION_TTL), time.time()
+        with self.lock:
+            self.sessions = {k: v for k, v in self.sessions.items() if v["exp"] > now}
+            self.sessions[self._sid(tok)] = {"exp": now + ttl, "ttl": ttl, "saved": now}
+            self._save_sessions()
+        return tok
+
+    def session_ok(self, tok):
+        if not tok or len(tok) > 200:
+            return False
+        sid = self._sid(tok)
+        with self.lock:
+            s = self.sessions.get(sid)
+            if not s:
+                return False
+            now = time.time()
+            if s["exp"] < now:
+                del self.sessions[sid]
+                self._save_sessions()
+                return False
+            s["exp"] = now + s["ttl"]  # sliding expiry, written to disk at most once an hour
+            if now - s["saved"] > 3600:
+                s["saved"] = now
+                self._save_sessions()
+            return True
+
+    def end_session(self, tok):
+        with self.lock:
+            if self.sessions.pop(self._sid(tok or ""), None):
+                self._save_sessions()
+
+    # -- HTTP Basic (API)
+    def check_basic(self, header, ip):
+        key = hashlib.sha256(header.encode()).hexdigest()
+        if key in self.ok_cache:
+            return True
+        if not header.startswith("Basic "):
+            return False
+        try:
+            user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
+        except ValueError:
+            return False
+        ok = self.verify(user, pw)
+        self.record(ip, ok)
+        if ok:
+            with self.lock:
+                self.ok_cache.add(key)
+        return ok
+
+    def change(self, current, new, keep_token=None):
+        if not self.enabled:
+            raise AppError("auth_disabled")
+        if not isinstance(current, str) or not isinstance(new, str):
+            raise AppError("bad_request", 400)
+        if not self.check_pw(current):
+            raise AppError("wrong_current")
+        if len(new) < MIN_PW_LEN:
+            raise AppError("pw_too_short", n=MIN_PW_LEN)
+        if new == current:
+            raise AppError("pw_same")
+        cred = hash_pw(new)
+        cred["user"] = self.user
+        if not self._save(cred):
+            raise AppError("data_not_writable")
+        with self.lock:
+            self.cred, self.source = cred, "file"
+            self.ok_cache.clear()
+            # sign out every other session, keep the current user's one
+            keep = self._sid(keep_token) if keep_token else None
+            self.sessions = {k: v for k, v in self.sessions.items() if k == keep}
+            self._save_sessions()
+
+
+AUTH = Auth()
+
+
+# ---------------------------------------------------------------- quiet hours
+SCHED_FILE = DATA / "schedule.json"
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def load_tz():
+    """Time zone for quiet hours. The alpine image has no time zone database: try Python's, then the
+    host's (visible thanks to pid: host), otherwise the container's local time."""
+    try:
+        from zoneinfo import ZoneInfo
+    except ImportError:
+        return None, time.strftime("%Z") or "local"
+    name = os.environ.get("TZ", "").lstrip(":")
+    if name:
+        try:
+            return ZoneInfo(name), name
+        except Exception:  # noqa: BLE001
+            pass
+    cands = [(HOST_PROC / "root/usr/share/zoneinfo" / name, name)] if name else []
+    cands += [(HOST_PROC / "root/etc/localtime", "host"), (Path("/etc/localtime"), "localtime")]
+    for p, label in cands:
+        try:
+            with open(p, "rb") as f:
+                return ZoneInfo.from_file(f, key=label), label
+        except (OSError, ValueError):
+            continue
+    return None, time.strftime("%Z") or "local"
+
+
+class Schedule:
+    DEFAULT = {"enabled": False, "start": "21:00", "end": "06:00", "max_dirty_gb": 50}
+
+    def __init__(self):
+        self.cfg = dict(self.DEFAULT)
+        try:
+            saved = json.loads(SCHED_FILE.read_text())
+            self.cfg.update({k: saved[k] for k in self.DEFAULT if k in saved})
+        except (OSError, ValueError):
+            pass
+        self.tz, self.tz_name = load_tz()
+
+    def now(self):
+        return datetime.now(self.tz) if self.tz else datetime.now().astimezone()
+
+    def in_window(self):
+        n = self.now()
+        m = n.hour * 60 + n.minute
+        s, e = (int(x[:2]) * 60 + int(x[3:]) for x in (self.cfg["start"], self.cfg["end"]))
+        return s <= m < e if s < e else (m >= s or m < e)
+
+    def wants_pause(self):
+        return self.cfg["enabled"] and self.in_window()
+
+    def update(self, body):
+        cfg = dict(self.cfg)
+        if "enabled" in body:
+            if not isinstance(body["enabled"], bool):
+                raise AppError("bad_request", 400)
+            cfg["enabled"] = body["enabled"]
+        for k in ("start", "end"):
+            if k in body:
+                if not isinstance(body[k], str) or not HHMM_RE.match(body[k]):
+                    raise AppError("bad_time")
+                cfg[k] = body[k]
+        if "max_dirty_gb" in body:
+            v = body["max_dirty_gb"]
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 10000:
+                raise AppError("bad_threshold")
+            cfg["max_dirty_gb"] = v
+        if cfg["start"] == cfg["end"]:
+            raise AppError("same_times")
+        if cfg["enabled"] and READ_ONLY:
+            raise AppError("sched_ro")
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            tmp = SCHED_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cfg))
+            os.replace(tmp, SCHED_FILE)
+        except OSError as e:
+            raise AppError("data_not_writable") from e
+        with LOCK:
+            changed = cfg != self.cfg
+            self.cfg = cfg
+            SCHED_RETRY.clear()
+        if changed:
+            log_event("schedule", "ev_sched_on" if cfg["enabled"] else "ev_sched_off",
+                      start=cfg["start"], end=cfg["end"], gb=cfg["max_dirty_gb"])
+
+    def status(self, lang):
+        with LOCK:
+            paused = dict(PAUSE_RESTORE)
+        return {**self.cfg, "now": self.now().strftime("%H:%M"), "tz": self.tz_name,
+                "in_window": self.in_window(), "paused": paused,
+                "events": [[t, n, tr(lang, k, kw)] for t, n, k, kw in reversed(EVENTS)]}
+
+
+SCHED = Schedule()
+
+
+# ---------------------------------------------------------------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"bcache-monitor/{VERSION}"
+
+    def log_message(self, fmt, *args):
+        if self.command == "POST":
+            super().log_message(fmt, *args)
+
+    # -- helpers
+    @property
+    def lang(self):
+        """UI language: X-BCM-Lang header sent by the page, otherwise the browser's Accept-Language."""
+        v = (self.headers.get("X-BCM-Lang") or self.headers.get("Accept-Language") or "").strip().lower()
+        return "fr" if v.startswith("fr") else "en"
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", headers=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "same-origin")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def msg(self, code, key, **kw):
+        return self.send(code, {"message" if code < 400 else "error": tr(self.lang, key, kw)})
+
+    def fail(self, e):
+        return self.send(e.status, {"error": tr(self.lang, e.key, e.kw)})
+
+    def redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def cookie(self, name):
+        # Parsed by hand: http.cookies.SimpleCookie drops the WHOLE header as soon as one cookie contains
+        # unusual characters, and the browser also sends the cookies of other apps on the same host
+        # (UGOS, Portainer... - same IP, other port).
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v.strip().strip('"')
+        return None
+
+    def session_cookie(self, tok, max_age):
+        parts = [f"{SESSION_COOKIE}={tok}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
+        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def logged_in(self):
+        return not AUTH.enabled or AUTH.session_ok(self.cookie(SESSION_COOKIE))
+
+    def authorized(self, api=True):
+        """True if authorized; otherwise the response (401 JSON, 429 or redirect to the sign-in page) is sent."""
+        if self.logged_in():
+            return True
+        hdr = self.headers.get("Authorization", "")
+        if api and hdr:  # API access with HTTP Basic (Home Assistant...), no browser popup
+            ip = self.client_address[0]
+            if AUTH.blocked(ip):
+                self.msg(429, "too_many_fails")
+                return False
+            if AUTH.check_basic(hdr, ip):
+                return True
+        if api:
+            self.send(401, {"error": tr(self.lang, "session_expired"), "login": "login"})
+        else:
+            self.redirect("login")
+        return False
+
+    def job_view(self, job):
+        j = dict(job)
+        if isinstance(j.get("error"), dict):
+            j["error"] = tr(self.lang, j["error"]["$k"], j["error"].get("$kw"))
+        return j
+
+    # -- routes
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/health":  # no authentication, for the Docker HEALTHCHECK
+            return self.send(200, {"ok": True})
+        if path in STATIC_FILES:
+            return self.send(200, (STATIC / path[1:]).read_bytes(), STATIC_FILES[path])
+        if path == "/login":
+            if self.logged_in():
+                return self.redirect("./")
+            return self.send(200, (STATIC / "login.html").read_bytes(), "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            if not self.authorized(api=False):
+                return None
+            return self.send(200, (STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/status":
+            if not self.authorized():
+                return None
+            devices = []
+            for n in list_devices():
+                try:
+                    devices.append(read_device(n))
+                except Exception as e:  # noqa: BLE001
+                    devices.append({"name": n, "error": str(e)})
+            with LOCK:
+                jobs = {k: self.job_view(v) for k, v in JOBS.items()}
+            return self.send(200, {"version": VERSION, "time": time.time(), "demo": DEMO, "read_only": READ_ONLY,
+                                   "default_writeback_percent": DEFAULT_WP, "max_writeback_percent": MAX_WP,
+                                   "devices": devices, "jobs": jobs, "history": HISTORY,
+                                   "system": host_system(), "schedule": SCHED.status(self.lang),
+                                   "flush_done_bytes": DONE_BYTES,
+                                   "auth": {"enabled": AUTH.enabled, "user": AUTH.user, "source": AUTH.source,
+                                            "min_length": MIN_PW_LEN}})
+        self.msg(404, "not_found")
+
+    def do_POST(self):
+        # CSRF protection: a form from another site cannot set this header (+ SameSite=Strict cookie).
+        if self.headers.get("X-BCM") != "1":
+            return self.msg(403, "csrf")
+        try:
+            length = min(int(self.headers.get("Content-Length", "0")), 4096)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, json.JSONDecodeError):
+            return self.msg(400, "bad_json")
+
+        if self.path == "/api/login":
+            if not AUTH.enabled:
+                return self.send(200, {"ok": True})
+            ip = self.client_address[0]
+            if AUTH.blocked(ip):
+                return self.msg(429, "too_many_fails")
+            ok = AUTH.verify(body.get("username"), body.get("password"))
+            AUTH.record(ip, ok)
+            if not ok:
+                return self.msg(401, "bad_login")
+            remember = body.get("remember") is True
+            tok = AUTH.new_session(remember)
+            return self.send(200, {"ok": True}, headers={
+                "Set-Cookie": self.session_cookie(tok, REMEMBER_TTL if remember else None)})
+
+        if self.path == "/api/logout":
+            AUTH.end_session(self.cookie(SESSION_COOKIE))
+            return self.send(200, {"ok": True}, headers={"Set-Cookie": self.session_cookie("", 0)})
+
+        if not self.authorized():
+            return None
+
+        try:
+            if self.path == "/api/password":
+                AUTH.change(body.get("current"), body.get("new"), keep_token=self.cookie(SESSION_COOKIE))
+                return self.msg(200, "pw_changed")
+            if self.path == "/api/schedule":
+                SCHED.update(body)
+                c = SCHED.cfg
+                return self.msg(200, "sched_on", start=c["start"], end=c["end"]) if c["enabled"] \
+                    else self.msg(200, "sched_off")
+            name = body.get("device", "")
+            if not isinstance(name, str) or not DEV_RE.match(name) or name not in list_devices():
+                return self.msg(400, "unknown_device")
+            if self.path == "/api/flush":
+                r = start_flush(name)
+                return self.msg(200, "flush_started_pause", dev=name) if SCHED.wants_pause() \
+                    else self.msg(200, "flush_started", dev=name, wp=r)
+            if self.path == "/api/cancel":
+                job = cancel_flush(name)
+                return self.msg(200, "cancel_pause") if job["then"] == "pause" \
+                    else self.msg(200, "cancel_restore", wp=job["restore"])
+            if self.path == "/api/writeback":
+                v = body.get("value")
+                when = set_writeback(name, v)
+                return self.msg(200, "wp_set" if when == "now" else "wp_later", v=v, dev=name)
+        except AppError as e:
+            return self.fail(e)
+        self.msg(404, "not_found")
+
+
+def main():
+    threading.Thread(target=monitor_loop, daemon=True).start()
+    mode = "DEMO" if DEMO else ("read-only" if READ_ONLY else "read/write")
+    print(f"bcache monitor {VERSION} on port {PORT} ({mode}), sysfs={SYS_ROOT}, devices={list_devices()}", flush=True)
+    if AUTH.enabled:
+        print(f"Authentication: user '{AUTH.user}', password from: {AUTH.source}", flush=True)
+    else:
+        print("Demo mode without a password: authentication disabled.", flush=True)
+    c = SCHED.cfg
+    print(f"Quiet hours: {'enabled' if c['enabled'] else 'disabled'} ({c['start']} -> {c['end']}, "
+          f"threshold {c['max_dirty_gb']} GB), time zone {SCHED.tz_name}, now {SCHED.now():%H:%M}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
