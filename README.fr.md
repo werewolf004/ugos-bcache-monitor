@@ -16,7 +16,16 @@ et définir une **plage silencieuse** pour que les disques durs arrêtent de gra
 - Page de connexion web (compatible avec les gestionnaires de mots de passe), interface en français et en anglais.
 - API JSON (`GET /api/status`) utilisable depuis Home Assistant.
 
-Python standard uniquement, aucune dépendance. Testé sur un UGREEN DXP6800 Pro (UGOS Pro, RAID5 + cache NVMe en RAID1).
+Python standard uniquement, aucune dépendance.
+
+## Prérequis
+
+- **Un NAS UGREEN de la gamme DXP** sous UGOS Pro. Testé uniquement sur un **DXP6800 Pro** (RAID5 de 5 disques
+  durs, cache SSD NVMe en RAID 1). Les autres modèles n'ont pas été testés.
+- **Un cache SSD en lecture-écriture** (writeback), créé dans le Gestionnaire de stockage d'UGOS. Le vidage et la
+  plage silencieuse n'ont de sens que dans ce mode : un cache en lecture seule ne contient jamais de données en
+  attente d'écriture sur les disques.
+- Docker (application Docker d'UGOS ou Portainer) et un accès SSH pour les commandes facultatives de la page Documentation.
 
 > **Projet non officiel**, sans lien avec UGREEN. Il écrit uniquement dans `/sys/block/bcache*/bcache/`, ne modifie
 > jamais la configuration du cache, et rien de ce qu'il fait ne survit à un redémarrage. À utiliser à vos risques.

@@ -415,6 +415,7 @@ function renderDevice(d){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>
       ${ro?"":`<button class="btn" data-action="restore">${t("restore_btn",{wp:S.default_writeback_percent})}</button>`}</div>`;
   }
+  if(d.cache_mode && d.cache_mode!=="writeback") alert += `<div class="alert"><span>${t("mode_alert",{mode:esc(modeLabel(d.cache_mode))})}</span></div>`;
   if(d.state==="inconsistent") alert += `<div class="alert crit"><span>${t("inconsistent_alert")}</span></div>`;
 
   let flush;

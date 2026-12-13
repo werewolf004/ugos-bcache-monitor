@@ -16,7 +16,15 @@ A small web interface to **monitor** the SSD cache (bcache) of a UGREEN NAS, **f
 - Web sign-in page (works with password managers), English and French interface.
 - JSON API (`GET /api/status`) usable from Home Assistant.
 
-Python standard library only, no dependency. Tested on a UGREEN DXP6800 Pro (UGOS Pro, RAID5 + NVMe RAID1 cache).
+Python standard library only, no dependency.
+
+## Requirements
+
+- **A UGREEN NAS of the DXP series** running UGOS Pro. Only tested on a **DXP6800 Pro** (RAID5 of 5 HDDs,
+  NVMe SSD cache in RAID 1). Other models are untested.
+- **An SSD cache in read-write mode** (writeback), created in the UGOS Storage Manager. The flush and quiet
+  hours only make sense in that mode: a read-only cache never holds data waiting to be written to the drives.
+- Docker (UGOS Docker app or Portainer) and SSH access for the optional commands of the Documentation page.
 
 > **Unofficial project**, not affiliated with UGREEN. It writes to `/sys/block/bcache*/bcache/` only, never
 > changes the cache configuration itself, and nothing it does survives a reboot. Use at your own risk.
