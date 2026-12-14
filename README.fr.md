@@ -56,6 +56,34 @@ le bon état. Pendant la pause, les données en attente n'existent que sur le ca
 
 ## Installation
 
+### Option A : image prête à l'emploi (le plus simple)
+
+Créer un projet (UGOS Docker → Projet, ou une stack Portainer) avec ce fichier compose. Seul un dossier `data`
+est nécessaire sur le NAS (ici `/volume1/docker/bcache-monitor/data`) :
+
+```yaml
+services:
+  bcache-monitor:
+    image: ghcr.io/werewolf004/ugos-bcache-monitor:latest
+    container_name: bcache-monitor
+    restart: unless-stopped
+    privileged: true
+    pid: host
+    ports:
+      - "8090:8090"
+    volumes:
+      - /volume1/docker/bcache-monitor/data:/data
+    environment:
+      BCM_PASSWORD: "change-me"   # mot de passe initial de "admin", à changer dans l'interface (Sécurité)
+      TZ: "Europe/Paris"          # votre fuseau horaire
+```
+
+Mise à jour : retélécharger l'image et recréer le conteneur (UGOS ou Portainer : redéployer le projet en
+retéléchargeant l'image ; SSH : `sudo docker compose pull && sudo docker compose up -d`). Fixez une version (`:1.2.0`) au lieu de `latest` si
+vous préférez mettre à jour à la main. Images publiées pour amd64 et arm64.
+
+### Option B : à partir des fichiers source
+
 1. Copier ce dossier sur le NAS, par ex. dans `/volume1/docker/bcache-monitor`.
 2. **Changer `BCM_PASSWORD`** dans `docker-compose.yml`, et mettre votre fuseau horaire dans `TZ`.
 3. Déployer :

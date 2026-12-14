@@ -54,6 +54,34 @@ state. While paused, dirty data only exists on the SSD cache: use a mirrored (RA
 
 ## Installation
 
+### Option A: ready-made image (simplest)
+
+Create a project (UGOS Docker → Project, or a Portainer stack) with this compose file. Only a `data` folder is
+needed on the NAS (here `/volume1/docker/bcache-monitor/data`):
+
+```yaml
+services:
+  bcache-monitor:
+    image: ghcr.io/werewolf004/ugos-bcache-monitor:latest
+    container_name: bcache-monitor
+    restart: unless-stopped
+    privileged: true
+    pid: host
+    ports:
+      - "8090:8090"
+    volumes:
+      - /volume1/docker/bcache-monitor/data:/data
+    environment:
+      BCM_PASSWORD: "change-me"   # initial password for "admin", change it in the UI (Security)
+      TZ: "Europe/Paris"          # your time zone
+```
+
+To update: pull the image again and recreate the container (UGOS or Portainer: redeploy the project and pull
+the image; SSH: `sudo docker compose pull && sudo docker compose up -d`). Pin a version (`:1.2.0`) instead of `latest` if you
+prefer to update by hand. Images are published for amd64 and arm64.
+
+### Option B: from the source files
+
 1. Copy this folder to the NAS, e.g. `/volume1/docker/bcache-monitor`.
 2. **Change `BCM_PASSWORD`** in `docker-compose.yml`, and set `TZ` to your time zone.
 3. Deploy it:
