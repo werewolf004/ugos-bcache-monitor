@@ -48,11 +48,16 @@ en: {
   q_same: "Same window every day", q_day: "Day", q_bad_time: "Invalid time",
   q_week_hint: "A window that ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs until Saturday morning. Untick a day to keep normal operation that night.",
   sub_today_off: "Off today",
+  q_auto: "Automatic safety threshold (recommended)",
+  q_reco: "Recommended: {gb} GB, i.e. {pct}% of the SSD cache ({size}).",
+  q_reco_warn: "Higher than the recommended {gb} GB: the cache could fill up with data waiting to be written before the safety flush starts, and writes would then slow down.",
+  q_reco_unknown: "Cache size unknown: no recommendation.",
+  q_reco_each: "Each volume uses the threshold of its own cache (GB): {list}.",
   day0: "Monday", day1: "Tuesday", day2: "Wednesday", day3: "Thursday", day4: "Friday", day5: "Saturday", day6: "Sunday",
   q_how_html: `<p>Outside quiet hours, bcache copies dirty data to the drives drop by drop (a few KB/s): one small write every 2-3 seconds, which a RAID5 turns into head movements on every drive. That is the regular seeking noise.</p>
       <ul>
         <li><b>At the start</b>: fast cache flush (a few minutes of noise), then writeback is paused. New writes stay on the SSD.</li>
-        <li><b>During the window</b>: if dirty data reaches the safety threshold, immediate flush, then paused again.</li>
+        <li><b>During the window</b>: if dirty data reaches the safety threshold, immediate flush, then paused again. In automatic mode, the threshold is 12.5% of the SSD cache (50 GB for a 400 GB cache).</li>
         <li><b>At the end</b>: fast flush, then back to normal operation.</li>
         <li>The window can be the same every day, or set day by day (a day can also be switched off).</li>
         <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state. The “Flush cache” button still works during the window.</li>
@@ -142,11 +147,16 @@ fr: {
   q_same: "Même plage tous les jours", q_day: "Jour", q_bad_time: "Heure invalide",
   q_week_hint: "Une plage qui finit après minuit appartient au jour où elle commence : vendredi 21:00 → 06:00 dure jusqu'au samedi matin. Décochez un jour pour garder le fonctionnement normal cette nuit-là.",
   sub_today_off: "Pas de plage aujourd'hui",
+  q_auto: "Seuil de sécurité automatique (conseillé)",
+  q_reco: "Conseillé : {gb} Go, soit {pct} % du cache SSD ({size}).",
+  q_reco_warn: "Plus haut que les {gb} Go conseillés : le cache risque de se remplir de données en attente avant le vidage de sécurité, et les écritures ralentiraient.",
+  q_reco_unknown: "Taille du cache inconnue : pas de conseil.",
+  q_reco_each: "Chaque volume utilise le seuil de son propre cache (Go) : {list}.",
   day0: "Lundi", day1: "Mardi", day2: "Mercredi", day3: "Jeudi", day4: "Vendredi", day5: "Samedi", day6: "Dimanche",
   q_how_html: `<p>Hors plage, bcache recopie les données en attente au compte-gouttes (quelques Ko/s) : une petite écriture toutes les 2 à 3 secondes, qu'un RAID5 transforme en mouvements de têtes sur tous les disques. C'est le grattage régulier.</p>
       <ul>
         <li><b>Au début de la plage</b> : vidage rapide du cache (quelques minutes de bruit), puis pause de la recopie. Les nouvelles écritures restent sur le SSD.</li>
-        <li><b>Pendant la plage</b> : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause.</li>
+        <li><b>Pendant la plage</b> : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause. En mode automatique, le seuil vaut 12,5 % du cache SSD (50 Go pour un cache de 400 Go).</li>
         <li><b>À la fin de la plage</b> : vidage rapide, puis retour au fonctionnement normal.</li>
         <li>La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut aussi être désactivé).</li>
         <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état. Le bouton « Vider le cache » reste utilisable pendant la plage.</li>

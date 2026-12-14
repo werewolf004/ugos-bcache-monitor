@@ -42,7 +42,8 @@ leurs têtes** : c'est le grattage régulier.
 La page **Plage silencieuse** met cette recopie en pause aux heures choisies :
 - **début** : vidage rapide (quelques minutes de bruit), puis `writeback_running=0` (en gardant
   `writeback_percent=0`, pour que bcache termine en quelques secondes le lot de blocs qu'il a déjà en mémoire) ;
-- **pendant la plage** : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause ;
+- **pendant la plage** : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause
+  (seuil automatique par défaut : 12,5 % du cache SSD, soit 50 Go pour un cache de 400 Go ; une valeur manuelle reste possible) ;
 - **fin** : vidage rapide, puis retour au `writeback_percent` d'avant.
 
 La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut être désactivé). Une plage

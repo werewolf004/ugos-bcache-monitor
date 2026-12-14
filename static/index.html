@@ -138,6 +138,10 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .qweek label.check{flex-basis:auto}
 .qform .qweek label.check.today{color:var(--pri)}
 .qweek input[type=time]:disabled{opacity:.4}
+.qthr{flex-basis:100%;display:flex;flex-direction:column;gap:8px}
+.qthr .qrow{align-items:center}
+.qthr input[type=number]:disabled{opacity:.6}
+.qthr .warnline{color:var(--warn,#e0a030);font-size:12.5px;max-width:560px}
 .kv.two{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media (max-width:760px){.kv.two{grid-template-columns:1fr}}
 .events{display:flex;flex-direction:column}
@@ -309,6 +313,23 @@ async function copyText(x){
 const QUIET = "__quiet";
 const isPaused = name => S.schedule && S.schedule.paused && S.schedule.paused[name]!=null;
 const originLabel = o => t("orig_"+o);
+const thrOf = name => ((S.schedule||{}).thresholds||{})[name] ?? (S.schedule||{}).max_dirty_gb;
+function recoInfo(){ // smallest cache among the volumes: the recommended threshold must fit all of them
+  const ds = (S.devices||[]).filter(d=>d.cache_size), q = S.schedule||{};
+  if(!ds.length) return null;
+  const d = ds.reduce((a,b)=>b.cache_size<a.cache_size?b:a);
+  return {gb: Math.max(1, Math.round(d.cache_size*(q.safety_ratio||0.125)/1024**3)), size: fmtBytes(d.cache_size), n: ds.length};
+}
+function thrHint(){
+  const r = recoInfo(), auto = $("#qAuto") && $("#qAuto").checked, v = parseInt(($("#qMax")||{}).value,10);
+  if(!r) return `<span class="small">${t("q_reco_unknown")}</span>`;
+  let h = `<span class="small">${t("q_reco",{gb:r.gb,size:r.size,pct:num((S.schedule.safety_ratio||0.125)*100,1)})}</span>`;
+  const ratio = (S.schedule||{}).safety_ratio||0.125;
+  const each = (S.devices||[]).filter(d=>d.cache_size).map(d=>[d.name, Math.max(1, Math.round(d.cache_size*ratio/1024**3))]);
+  if(auto && new Set(each.map(x=>x[1])).size > 1) h += `<span class="small">${t("q_reco_each",{list:each.map(([n,g])=>`${esc(n)} : ${g}`).join(" · ")})}</span>`;
+  if(!auto && v > r.gb) h += `<span class="warnline">⚠ ${t("q_reco_warn",{gb:r.gb})}</span>`;
+  return h;
+}
 function quietSub(){
   const q = S.schedule; if(!q) return "—";
   if(!q.enabled) return t("sub_disabled");
@@ -325,7 +346,7 @@ function quietLive(){
     else if(isPaused(d.name)) st = pill("good","✓",t("q_paused"));
     else if(d.writeback_running==="0") st = pill("warn","!",t("q_stopped"));
     else st = pill("neutral","–",t("q_normal"));
-    return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:q.max_dirty_gb}):""}</span></div>`;
+    return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:thrOf(d.name)}):""}</span></div>`;
   }).join("");
   const ev = (q.events||[]).slice(0,15);
   return `<div class="kv two">
@@ -338,7 +359,7 @@ function quietLive(){
                 : `<p class="small" style="margin:0">${t("q_nolog")}</p>`}`;
 }
 function renderQuiet(){
-  if($("#qForm") && $("#qForm").dataset.lang===LANG){ $("#qLive").innerHTML = quietLive(); return; } // keep what is being typed
+  if($("#qForm") && $("#qForm").dataset.lang===LANG){ $("#qLive").innerHTML = quietLive(); $("#qThrHint").innerHTML = thrHint(); return; } // keep what is being typed
   const q = S.schedule || {}, ro = S.read_only;
   $("#content").innerHTML = `
     <div class="head"><div><h2>${t("q_title")}</h2><p>${t("q_sub")}</p></div></div>
@@ -358,7 +379,13 @@ function renderQuiet(){
           <input type="time" class="qDayEnd" data-i="${i}" value="${esc(d.end)}" ${d.on?"":"disabled"}>`).join("")}
           <span class="small hint">${t("q_week_hint")}</span>
         </div>
-        <label>${t("q_threshold")}<input type="number" id="qMax" min="1" max="10000" value="${q.max_dirty_gb||50}" required></label>
+        <div class="qthr">
+          <label class="check"><input type="checkbox" id="qAuto" ${q.auto_threshold!==false?"checked":""}> ${t("q_auto")}</label>
+          <div class="qrow">
+            <label>${t("q_threshold")}<input type="number" id="qMax" min="1" max="10000" value="${q.auto_threshold!==false && recoInfo() ? recoInfo().gb : (q.max_dirty_gb||50)}" ${q.auto_threshold!==false?"disabled":""}></label>
+          </div>
+          <div class="qthr hintbox" id="qThrHint">${thrHint()}</div>
+        </div>
         <div><button class="btn primary" type="submit" ${ro?"disabled":""}>${t("save")}</button></div>
       </form>
       ${ro?`<p class="small" style="margin:12px 0 0">${t("q_ro")}</p>`:""}
@@ -367,6 +394,7 @@ function renderQuiet(){
     <div class="card doc"><header><h4>${t("q_how")}</h4></header><div class="body">${t("q_how_html")}</div></div>`;
 }
 
+document.addEventListener("input", e=>{ if(e.target.id==="qMax") $("#qThrHint").innerHTML = thrHint(); });
 document.addEventListener("change", e=>{
   if(e.target.id==="qSame"){
     const same = e.target.checked;
@@ -377,6 +405,12 @@ document.addEventListener("change", e=>{
         $(`.qDayStart[data-i="${i}"]`).disabled=false; $(`.qDayEnd[data-i="${i}"]`).disabled=false; });
     }
     $("#qSameRow").hidden = !same; $("#qWeek").hidden = same;
+  }
+  if(e.target.id==="qAuto"){
+    const r = recoInfo(), q = S.schedule||{};
+    $("#qMax").disabled = e.target.checked;
+    $("#qMax").value = e.target.checked && r ? r.gb : (q.auto_threshold===false ? q.max_dirty_gb : (r ? r.gb : q.max_dirty_gb||50));
+    $("#qThrHint").innerHTML = thrHint();
   }
   if(e.target.classList.contains("qDayOn")){
     const i=e.target.dataset.i;
@@ -390,10 +424,12 @@ document.addEventListener("submit", async e=>{
     const same = $("#qSame").checked;
     const days = [...document.querySelectorAll(".qDayOn")].map(c=>{ const i=c.dataset.i;
       return {on:c.checked, start:$(`.qDayStart[data-i="${i}"]`).value, end:$(`.qDayEnd[data-i="${i}"]`).value}; });
-    const body = {enabled:$("#qOn").checked, same, max_dirty_gb:parseInt($("#qMax").value,10)};
+    const auto = $("#qAuto").checked;
+    const body = {enabled:$("#qOn").checked, same, auto_threshold:auto};
+    if(!auto) body.max_dirty_gb = parseInt($("#qMax").value,10);
     if(same){ body.start=$("#qStart").value; body.end=$("#qEnd").value; } else body.days = days;
     if((same && (!body.start || !body.end)) || (!same && days.some(d=>d.on && (!d.start || !d.end)))) return toast(t("q_bad_time"),"crit");
-    if(!(body.max_dirty_gb>=1)) return toast(t("q_invalid"),"crit");
+    if(!auto && !(body.max_dirty_gb>=1)) return toast(t("q_invalid"),"crit");
     return act("api/schedule", body);
   }
   if(e.target.id!=="pwForm") return;
@@ -452,7 +488,7 @@ function renderDevice(d){
   const ro = S.read_only, paused = isPaused(d.name), q = S.schedule || {};
   let alert = "";
   if(paused && !running){
-    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.until||"?"),gb:q.max_dirty_gb})}</span>
+    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.until||"?"),gb:thrOf(d.name)})}</span>
       <button class="btn" data-dev="${QUIET}">${t("settings_btn")}</button></div>`;
   }else if(d.writeback_percent===0 && !running){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>

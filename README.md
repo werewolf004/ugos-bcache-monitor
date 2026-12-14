@@ -40,7 +40,8 @@ small write means reading and rewriting parity, so **every drive seeks** — the
 The **Quiet hours** page pauses that writeback at the times you choose:
 - **start**: fast flush (a few minutes of noise), then `writeback_running=0` (keeping `writeback_percent=0`
   so bcache drains within seconds the batch of keys it already holds in memory);
-- **during the window**: if dirty data reaches the safety threshold, immediate flush, then paused again;
+- **during the window**: if dirty data reaches the safety threshold, immediate flush, then paused again
+  (automatic threshold by default: 12.5% of the SSD cache, i.e. 50 GB for a 400 GB cache; a manual value can be set);
 - **end**: fast flush, then back to the previous `writeback_percent`.
 
 The window can be the same every day, or set day by day (a day can be switched off). A window that

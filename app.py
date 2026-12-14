@@ -37,7 +37,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -114,6 +114,8 @@ MSG = {
                    "Start and end times must be different."),
     "same_times_day": ("{day} : l'heure de début et l'heure de fin doivent être différentes.",
                        "{day}: start and end times must be different."),
+    "thr_gb": ("{gb} Go", "{gb} GB"),
+    "thr_auto": ("auto (12,5 % du cache)", "auto (12.5% of the cache)"),
     "day0": ("Lundi", "Monday"), "day1": ("Mardi", "Tuesday"), "day2": ("Mercredi", "Wednesday"),
     "day3": ("Jeudi", "Thursday"), "day4": ("Vendredi", "Friday"), "day5": ("Samedi", "Saturday"),
     "day6": ("Dimanche", "Sunday"),
@@ -146,14 +148,14 @@ MSG = {
                        "Cache flushed in {s} s; back to normal (writeback_percent {wp}%)."),
     "ev_sched_err": ("Plage silencieuse : action impossible ({err}). Nouvel essai dans 5 min.",
                      "Quiet hours: action failed ({err}). Retrying in 5 min."),
-    "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb} Go).",
-                    "Quiet hours enabled ({start} → {end}, threshold {gb} GB)."),
-    "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb} Go).",
-                     "Quiet hours disabled ({start} → {end}, threshold {gb} GB)."),
-    "ev_sched_on_week": ("Plage silencieuse activée (horaires par jour, seuil {gb} Go).",
-                         "Quiet hours enabled (per-day times, threshold {gb} GB)."),
-    "ev_sched_off_week": ("Plage silencieuse désactivée (horaires par jour, seuil {gb} Go).",
-                          "Quiet hours disabled (per-day times, threshold {gb} GB)."),
+    "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb}).",
+                    "Quiet hours enabled ({start} → {end}, threshold {gb})."),
+    "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb}).",
+                     "Quiet hours disabled ({start} → {end}, threshold {gb})."),
+    "ev_sched_on_week": ("Plage silencieuse activée (horaires par jour, seuil {gb}).",
+                         "Quiet hours enabled (per-day times, threshold {gb})."),
+    "ev_sched_off_week": ("Plage silencieuse désactivée (horaires par jour, seuil {gb}).",
+                          "Quiet hours disabled (per-day times, threshold {gb})."),
 }
 
 
@@ -415,7 +417,7 @@ def schedule_tick(name, d, now):
                 PAUSE_RESTORE[name] = wp if wp and wp > 0 else DEFAULT_WP
             if not paused:
                 _start_flush(name, "schedule_start")
-            elif d["dirty_bytes"] is not None and d["dirty_bytes"] >= cfg["max_dirty_gb"] * UNITS["G"]:
+            elif d["dirty_bytes"] is not None and d["dirty_bytes"] >= SCHED.threshold_gb(d) * UNITS["G"]:
                 _start_flush(name, "safety")
         elif paused:
             _start_flush(name, "schedule_end")
@@ -728,6 +730,14 @@ AUTH = Auth()
 
 # ---------------------------------------------------------------- quiet hours
 SCHED_FILE = DATA / "schedule.json"
+SAFETY_RATIO = 0.125  # automatic safety threshold: 1/8 of the SSD cache (50 GB for a 400 GB cache)
+
+
+def recommended_gb(cache_size):
+    """Recommended safety threshold (GB) for a cache of cache_size bytes, or None if the size is unknown."""
+    return max(1, round(cache_size * SAFETY_RATIO / UNITS["G"])) if cache_size else None
+
+
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -759,7 +769,7 @@ class Schedule:
     """Quiet hours. Either the same window every day ("same"), or one window per weekday ("days", Monday
     first, each one can be switched off). A window that crosses midnight belongs to the day it starts:
     Friday 21:00 -> 06:00 runs from Friday evening to Saturday morning."""
-    DEFAULT = {"enabled": False, "same": True, "start": "21:00", "end": "06:00", "days": None, "max_dirty_gb": 50}
+    DEFAULT = {"enabled": False, "same": True, "start": "21:00", "end": "06:00", "days": None, "auto_threshold": True, "max_dirty_gb": 50}
 
     def __init__(self):
         self.cfg = dict(self.DEFAULT)
@@ -814,7 +824,7 @@ class Schedule:
 
     def update(self, body):
         cfg = dict(self.cfg)
-        for k in ("enabled", "same"):
+        for k in ("enabled", "same", "auto_threshold"):
             if k in body:
                 if not isinstance(body[k], bool):
                     raise AppError("bad_request", 400)
@@ -861,12 +871,22 @@ class Schedule:
             key, kw = self.describe("ev_sched_on" if cfg["enabled"] else "ev_sched_off")
             log_event("schedule", key, **kw)
 
+    def threshold_gb(self, d):
+        """Safety threshold (GB) of one device: 1/8 of its cache in automatic mode, else the manual value."""
+        if self.cfg["auto_threshold"]:
+            return recommended_gb(d.get("cache_size")) or self.cfg["max_dirty_gb"]
+        return self.cfg["max_dirty_gb"]
+
+    def thresholds(self):
+        return {d["name"]: self.threshold_gb(d) for d in (device_info(n) for n in list_devices())}
+
     def describe(self, key):
         """(message key, kwargs) describing the settings: same window every day, or per weekday."""
         c = self.cfg
+        gb = {"$k": "thr_auto"} if c["auto_threshold"] else {"$k": "thr_gb", "$kw": {"gb": c["max_dirty_gb"]}}
         if c["same"]:
-            return key, {"start": c["start"], "end": c["end"], "gb": c["max_dirty_gb"]}
-        return key + "_week", {"gb": c["max_dirty_gb"]}
+            return key, {"start": c["start"], "end": c["end"], "gb": gb}
+        return key + "_week", {"gb": gb}
 
     def status(self, lang):
         with LOCK:
@@ -876,6 +896,7 @@ class Schedule:
         return {**self.cfg, "now": n.strftime("%H:%M"), "weekday": n.weekday(), "tz": self.tz_name,
                 "in_window": self.in_window(), "until": self.current_end(),
                 "today": {"on": on, "start": st, "end": en}, "paused": paused,
+                "thresholds": self.thresholds(), "safety_ratio": SAFETY_RATIO,
                 "events": [[t, n_, tr(lang, k, kw)] for t, n_, k, kw in reversed(EVENTS)]}
 
 
@@ -1079,7 +1100,7 @@ def main():
     c = SCHED.cfg
     times = f"{c['start']} -> {c['end']}" if c["same"] else "per-day times"
     print(f"Quiet hours: {'enabled' if c['enabled'] else 'disabled'} ({times}, "
-          f"threshold {c['max_dirty_gb']} GB), time zone {SCHED.tz_name}, now {SCHED.now():%H:%M}", flush=True)
+          f"threshold {'auto ' + str(SCHED.thresholds()) if c['auto_threshold'] else str(c['max_dirty_gb']) + ' GB'}), time zone {SCHED.tz_name}, now {SCHED.now():%H:%M}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 
