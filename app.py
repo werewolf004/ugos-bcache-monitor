@@ -868,7 +868,7 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def session_cookie(self, tok, max_age):
-        parts = [f"{SESSION_COOKIE}={tok}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        parts = [f"{SESSION_COOKIE}={tok}", "Path=/", "HttpOnly", "SameSite=Lax"]
         if max_age is not None:
             parts.append(f"Max-Age={max_age}")
         if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
@@ -938,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
         self.msg(404, "not_found")
 
     def do_POST(self):
-        # CSRF protection: a form from another site cannot set this header (+ SameSite=Strict cookie).
+        # CSRF protection: a form from another site cannot set this header (the Lax cookie is still sent when opening the page from a link).
         if self.headers.get("X-BCM") != "1":
             return self.msg(403, "csrf")
         try:

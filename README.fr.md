@@ -71,7 +71,7 @@ le bon état. Pendant la pause, les données en attente n'existent que sur le ca
 **Gardez-le sur votre réseau local.** Ne l'exposez jamais sur Internet ; passez par un VPN pour un accès à distance.
 
 ## Connexion et mot de passe
-- Page de connexion web (`/login`) ; cookie de session (HttpOnly, SameSite=Strict) : 12 h glissantes, ou 30 jours
+- Page de connexion web (`/login`) ; cookie de session (HttpOnly, SameSite=Lax) : 12 h glissantes, ou 30 jours
   avec « Rester connecté ». Les sessions sont enregistrées (hachées) dans `data/sessions.json` et survivent à un redémarrage.
 - `BCM_PASSWORD` n'est que le mot de passe **initial**. Celui défini dans **Sécurité** est stocké haché
   (PBKDF2-SHA256) dans `data/credentials.json` et fait foi ensuite.

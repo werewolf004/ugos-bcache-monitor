@@ -69,7 +69,7 @@ state. While paused, dirty data only exists on the SSD cache: use a mirrored (RA
 **Keep it on your local network.** Never expose it to the Internet; use a VPN for remote access.
 
 ## Sign-in and password
-- Web sign-in page (`/login`); session cookie (HttpOnly, SameSite=Strict): 12 h sliding, or 30 days with
+- Web sign-in page (`/login`); session cookie (HttpOnly, SameSite=Lax): 12 h sliding, or 30 days with
   “Keep me signed in”. Sessions are stored (hashed) in `data/sessions.json` and survive a restart.
 - `BCM_PASSWORD` is only the **initial** password. The one set in **Security** is stored hashed
   (PBKDF2-SHA256) in `data/credentials.json` and takes precedence.
