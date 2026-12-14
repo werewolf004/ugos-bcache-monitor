@@ -37,7 +37,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -112,9 +112,15 @@ MSG = {
                       "The safety threshold must be an integer between 1 and 10000 GB."),
     "same_times": ("L'heure de début et l'heure de fin doivent être différentes.",
                    "Start and end times must be different."),
+    "same_times_day": ("{day} : l'heure de début et l'heure de fin doivent être différentes.",
+                       "{day}: start and end times must be different."),
+    "day0": ("Lundi", "Monday"), "day1": ("Mardi", "Tuesday"), "day2": ("Mercredi", "Wednesday"),
+    "day3": ("Jeudi", "Thursday"), "day4": ("Vendredi", "Friday"), "day5": ("Samedi", "Saturday"),
+    "day6": ("Dimanche", "Sunday"),
     "sched_ro": ("Mode lecture seule (BCM_READ_ONLY=1) : la plage silencieuse est indisponible.",
                  "Read-only mode (BCM_READ_ONLY=1): quiet hours are unavailable."),
     "sched_on": ("Plage silencieuse activée : {start} → {end}.", "Quiet hours enabled: {start} → {end}."),
+    "sched_on_week": ("Plage silencieuse activée, horaires par jour.", "Quiet hours enabled, per-day times."),
     "sched_off": ("Plage silencieuse désactivée.", "Quiet hours disabled."),
     "flush_started": ("Vidage lancé sur {dev} (restauration à {wp} % à la fin).",
                       "Flush started on {dev} (writeback_percent back to {wp}% when done)."),
@@ -144,6 +150,10 @@ MSG = {
                     "Quiet hours enabled ({start} → {end}, threshold {gb} GB)."),
     "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb} Go).",
                      "Quiet hours disabled ({start} → {end}, threshold {gb} GB)."),
+    "ev_sched_on_week": ("Plage silencieuse activée (horaires par jour, seuil {gb} Go).",
+                         "Quiet hours enabled (per-day times, threshold {gb} GB)."),
+    "ev_sched_off_week": ("Plage silencieuse désactivée (horaires par jour, seuil {gb} Go).",
+                          "Quiet hours disabled (per-day times, threshold {gb} GB)."),
 }
 
 
@@ -438,7 +448,7 @@ def monitor_loop():
                             if job["origin"] != "manual" or job["then"] == "pause":
                                 dur = int(now - job["started"])
                                 if job["then"] == "pause":
-                                    log_event(name, "ev_done_pause", s=dur, end=SCHED.cfg["end"])
+                                    log_event(name, "ev_done_pause", s=dur, end=SCHED.current_end() or "?")
                                 else:
                                     log_event(name, "ev_done_normal", s=dur, wp=job["restore"])
                         except AppError as e:
@@ -746,7 +756,10 @@ def load_tz():
 
 
 class Schedule:
-    DEFAULT = {"enabled": False, "start": "21:00", "end": "06:00", "max_dirty_gb": 50}
+    """Quiet hours. Either the same window every day ("same"), or one window per weekday ("days", Monday
+    first, each one can be switched off). A window that crosses midnight belongs to the day it starts:
+    Friday 21:00 -> 06:00 runs from Friday evening to Saturday morning."""
+    DEFAULT = {"enabled": False, "same": True, "start": "21:00", "end": "06:00", "days": None, "max_dirty_gb": 50}
 
     def __init__(self):
         self.cfg = dict(self.DEFAULT)
@@ -755,38 +768,82 @@ class Schedule:
             self.cfg.update({k: saved[k] for k in self.DEFAULT if k in saved})
         except (OSError, ValueError):
             pass
+        if not self._days_ok(self.cfg["days"]):  # first start, or file from 1.0.0 (same window every day)
+            self.cfg["days"] = [{"on": True, "start": self.cfg["start"], "end": self.cfg["end"]} for _ in range(7)]
         self.tz, self.tz_name = load_tz()
+
+    @staticmethod
+    def _days_ok(days):
+        return (isinstance(days, list) and len(days) == 7 and all(
+            isinstance(d, dict) and isinstance(d.get("on"), bool)
+            and all(isinstance(d.get(k), str) and HHMM_RE.match(d[k]) for k in ("start", "end")) for d in days))
 
     def now(self):
         return datetime.now(self.tz) if self.tz else datetime.now().astimezone()
 
-    def in_window(self):
+    def day(self, wd, cfg=None):
+        """(on, start, end) of the window that starts on weekday wd (0 = Monday)."""
+        c = cfg or self.cfg
+        if c["same"]:
+            return True, c["start"], c["end"]
+        d = c["days"][wd]
+        return d["on"], d["start"], d["end"]
+
+    def current_end(self):
+        """End time (HH:MM) of the window we are in, or None outside quiet hours."""
         n = self.now()
-        m = n.hour * 60 + n.minute
-        s, e = (int(x[:2]) * 60 + int(x[3:]) for x in (self.cfg["start"], self.cfg["end"]))
-        return s <= m < e if s < e else (m >= s or m < e)
+        m, wd = n.hour * 60 + n.minute, n.weekday()
+        mins = lambda x: int(x[:2]) * 60 + int(x[3:])
+        on, st, en = self.day(wd)
+        if on:
+            s, e = mins(st), mins(en)
+            if (s <= m < e) if s < e else m >= s:
+                return en
+        on, st, en = self.day((wd - 1) % 7)  # yesterday's window, if it runs past midnight
+        if on:
+            s, e = mins(st), mins(en)
+            if s > e and m < e:
+                return en
+        return None
+
+    def in_window(self):
+        return self.current_end() is not None
 
     def wants_pause(self):
         return self.cfg["enabled"] and self.in_window()
 
     def update(self, body):
         cfg = dict(self.cfg)
-        if "enabled" in body:
-            if not isinstance(body["enabled"], bool):
-                raise AppError("bad_request", 400)
-            cfg["enabled"] = body["enabled"]
+        for k in ("enabled", "same"):
+            if k in body:
+                if not isinstance(body[k], bool):
+                    raise AppError("bad_request", 400)
+                cfg[k] = body[k]
         for k in ("start", "end"):
             if k in body:
                 if not isinstance(body[k], str) or not HHMM_RE.match(body[k]):
                     raise AppError("bad_time")
                 cfg[k] = body[k]
+        if "days" in body:
+            days = body["days"]
+            if not isinstance(days, list) or len(days) != 7 or not all(isinstance(d, dict) for d in days):
+                raise AppError("bad_request", 400)
+            if not all(isinstance(d.get("on"), bool) for d in days):
+                raise AppError("bad_request", 400)
+            if not all(isinstance(d.get(k), str) and HHMM_RE.match(d[k]) for d in days for k in ("start", "end")):
+                raise AppError("bad_time")
+            cfg["days"] = [{"on": d["on"], "start": d["start"], "end": d["end"]} for d in days]
         if "max_dirty_gb" in body:
             v = body["max_dirty_gb"]
             if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 10000:
                 raise AppError("bad_threshold")
             cfg["max_dirty_gb"] = v
-        if cfg["start"] == cfg["end"]:
+        if cfg["same"] and cfg["start"] == cfg["end"]:
             raise AppError("same_times")
+        if not cfg["same"]:
+            for wd, d in enumerate(cfg["days"]):
+                if d["on"] and d["start"] == d["end"]:
+                    raise AppError("same_times_day", day={"$k": f"day{wd}"})
         if cfg["enabled"] and READ_ONLY:
             raise AppError("sched_ro")
         try:
@@ -801,15 +858,25 @@ class Schedule:
             self.cfg = cfg
             SCHED_RETRY.clear()
         if changed:
-            log_event("schedule", "ev_sched_on" if cfg["enabled"] else "ev_sched_off",
-                      start=cfg["start"], end=cfg["end"], gb=cfg["max_dirty_gb"])
+            key, kw = self.describe("ev_sched_on" if cfg["enabled"] else "ev_sched_off")
+            log_event("schedule", key, **kw)
+
+    def describe(self, key):
+        """(message key, kwargs) describing the settings: same window every day, or per weekday."""
+        c = self.cfg
+        if c["same"]:
+            return key, {"start": c["start"], "end": c["end"], "gb": c["max_dirty_gb"]}
+        return key + "_week", {"gb": c["max_dirty_gb"]}
 
     def status(self, lang):
         with LOCK:
             paused = dict(PAUSE_RESTORE)
-        return {**self.cfg, "now": self.now().strftime("%H:%M"), "tz": self.tz_name,
-                "in_window": self.in_window(), "paused": paused,
-                "events": [[t, n, tr(lang, k, kw)] for t, n, k, kw in reversed(EVENTS)]}
+        n = self.now()
+        on, st, en = self.day(n.weekday())
+        return {**self.cfg, "now": n.strftime("%H:%M"), "weekday": n.weekday(), "tz": self.tz_name,
+                "in_window": self.in_window(), "until": self.current_end(),
+                "today": {"on": on, "start": st, "end": en}, "paused": paused,
+                "events": [[t, n_, tr(lang, k, kw)] for t, n_, k, kw in reversed(EVENTS)]}
 
 
 SCHED = Schedule()
@@ -977,9 +1044,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.msg(200, "pw_changed")
             if self.path == "/api/schedule":
                 SCHED.update(body)
-                c = SCHED.cfg
-                return self.msg(200, "sched_on", start=c["start"], end=c["end"]) if c["enabled"] \
-                    else self.msg(200, "sched_off")
+                if not SCHED.cfg["enabled"]:
+                    return self.msg(200, "sched_off")
+                key, kw = SCHED.describe("sched_on")
+                return self.msg(200, key, **kw)
             name = body.get("device", "")
             if not isinstance(name, str) or not DEV_RE.match(name) or name not in list_devices():
                 return self.msg(400, "unknown_device")
@@ -1009,7 +1077,8 @@ def main():
     else:
         print("Demo mode without a password: authentication disabled.", flush=True)
     c = SCHED.cfg
-    print(f"Quiet hours: {'enabled' if c['enabled'] else 'disabled'} ({c['start']} -> {c['end']}, "
+    times = f"{c['start']} -> {c['end']}" if c["same"] else "per-day times"
+    print(f"Quiet hours: {'enabled' if c['enabled'] else 'disabled'} ({times}, "
           f"threshold {c['max_dirty_gb']} GB), time zone {SCHED.tz_name}, now {SCHED.now():%H:%M}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

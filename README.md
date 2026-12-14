@@ -43,6 +43,9 @@ The **Quiet hours** page pauses that writeback at the times you choose:
 - **during the window**: if dirty data reaches the safety threshold, immediate flush, then paused again;
 - **end**: fast flush, then back to the previous `writeback_percent`.
 
+The window can be the same every day, or set day by day (a day can be switched off). A window that
+ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs until Saturday morning.
+
 Measured on a 5-drive RAID5: with the cache flushed and writeback paused, the drives go from several writes
 per second to a few per minute. Settings are stored in `data/schedule.json`. The state is read back from
 `/sys` every 5 s, so after a restart of the container or of the NAS the schedule puts itself back in the right

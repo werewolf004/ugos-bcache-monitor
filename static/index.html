@@ -129,6 +129,15 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .qform label.check{flex-direction:row;align-items:center;gap:8px;color:var(--text);font-weight:500;flex-basis:100%}
 .qform input[type=time]{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
 .qform input[type=checkbox]{width:17px;height:17px;accent-color:var(--pri)}
+.qform .qrow{display:flex;flex-wrap:wrap;gap:16px 22px;align-items:flex-end;flex-basis:100%}
+.qform .qrow[hidden],.qform .qweek[hidden]{display:none}
+.qweek{flex-basis:100%;display:grid;grid-template-columns:140px 120px 120px;gap:8px 18px;align-items:center}
+.qweek input[type=time]{width:100%;box-sizing:border-box}
+.qweek .hint{grid-column:1/-1;max-width:440px}
+.qweek .qh{font-size:12px;color:var(--text3)}
+.qweek label.check{flex-basis:auto}
+.qform .qweek label.check.today{color:var(--pri)}
+.qweek input[type=time]:disabled{opacity:.4}
 .kv.two{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media (max-width:760px){.kv.two{grid-template-columns:1fr}}
 .events{display:flex;flex-direction:column}
@@ -303,8 +312,9 @@ const originLabel = o => t("orig_"+o);
 function quietSub(){
   const q = S.schedule; if(!q) return "—";
   if(!q.enabled) return t("sub_disabled");
-  if(Object.keys(q.paused||{}).length) return t("sub_paused",{end:q.end});
-  return t("sub_window",{start:q.start,end:q.end});
+  if(Object.keys(q.paused||{}).length && q.until) return t("sub_paused",{end:q.until});
+  if(!q.today || !q.today.on) return t("sub_today_off");
+  return t("sub_window",{start:q.today.start,end:q.today.end});
 }
 function quietLive(){
   const q = S.schedule || {};
@@ -335,8 +345,19 @@ function renderQuiet(){
     <div class="card"><header><h4>${t("q_settings")}</h4></header><div class="body">
       <form id="qForm" class="qform" data-lang="${LANG}">
         <label class="check"><input type="checkbox" id="qOn" ${q.enabled?"checked":""} ${ro?"disabled":""}> ${t("q_enable")}</label>
-        <label>${t("q_start")}<input type="time" id="qStart" value="${esc(q.start||"21:00")}" required></label>
-        <label>${t("q_end")}<input type="time" id="qEnd" value="${esc(q.end||"06:00")}" required></label>
+        <label class="check"><input type="checkbox" id="qSame" ${q.same!==false?"checked":""}> ${t("q_same")}</label>
+        <div class="qrow" id="qSameRow" ${q.same===false?"hidden":""}>
+          <label>${t("q_start")}<input type="time" id="qStart" value="${esc(q.start||"21:00")}"></label>
+          <label>${t("q_end")}<input type="time" id="qEnd" value="${esc(q.end||"06:00")}"></label>
+        </div>
+        <div class="qweek" id="qWeek" ${q.same===false?"":"hidden"}>
+          <span class="qh">${t("q_day")}</span><span class="qh">${t("q_start")}</span><span class="qh">${t("q_end")}</span>
+          ${(q.days||[]).map((d,i)=>`
+          <label class="check${i===q.weekday?" today":""}"><input type="checkbox" class="qDayOn" data-i="${i}" ${d.on?"checked":""}> ${t("day"+i)}</label>
+          <input type="time" class="qDayStart" data-i="${i}" value="${esc(d.start)}" ${d.on?"":"disabled"}>
+          <input type="time" class="qDayEnd" data-i="${i}" value="${esc(d.end)}" ${d.on?"":"disabled"}>`).join("")}
+          <span class="small hint">${t("q_week_hint")}</span>
+        </div>
         <label>${t("q_threshold")}<input type="number" id="qMax" min="1" max="10000" value="${q.max_dirty_gb||50}" required></label>
         <div><button class="btn primary" type="submit" ${ro?"disabled":""}>${t("save")}</button></div>
       </form>
@@ -346,10 +367,32 @@ function renderQuiet(){
     <div class="card doc"><header><h4>${t("q_how")}</h4></header><div class="body">${t("q_how_html")}</div></div>`;
 }
 
+document.addEventListener("change", e=>{
+  if(e.target.id==="qSame"){
+    const same = e.target.checked;
+    if(!same){ // first time per-day: start from the common window
+      const st=$("#qStart").value, en=$("#qEnd").value, q=S.schedule||{};
+      if(q.same!==false) document.querySelectorAll(".qDayOn").forEach(c=>{ const i=c.dataset.i;
+        c.checked=true; $(`.qDayStart[data-i="${i}"]`).value=st; $(`.qDayEnd[data-i="${i}"]`).value=en;
+        $(`.qDayStart[data-i="${i}"]`).disabled=false; $(`.qDayEnd[data-i="${i}"]`).disabled=false; });
+    }
+    $("#qSameRow").hidden = !same; $("#qWeek").hidden = same;
+  }
+  if(e.target.classList.contains("qDayOn")){
+    const i=e.target.dataset.i;
+    $(`.qDayStart[data-i="${i}"]`).disabled = $(`.qDayEnd[data-i="${i}"]`).disabled = !e.target.checked;
+  }
+});
+
 document.addEventListener("submit", async e=>{
   e.preventDefault();
   if(e.target.id==="qForm"){
-    const body = {enabled:$("#qOn").checked, start:$("#qStart").value, end:$("#qEnd").value, max_dirty_gb:parseInt($("#qMax").value,10)};
+    const same = $("#qSame").checked;
+    const days = [...document.querySelectorAll(".qDayOn")].map(c=>{ const i=c.dataset.i;
+      return {on:c.checked, start:$(`.qDayStart[data-i="${i}"]`).value, end:$(`.qDayEnd[data-i="${i}"]`).value}; });
+    const body = {enabled:$("#qOn").checked, same, max_dirty_gb:parseInt($("#qMax").value,10)};
+    if(same){ body.start=$("#qStart").value; body.end=$("#qEnd").value; } else body.days = days;
+    if((same && (!body.start || !body.end)) || (!same && days.some(d=>d.on && (!d.start || !d.end)))) return toast(t("q_bad_time"),"crit");
     if(!(body.max_dirty_gb>=1)) return toast(t("q_invalid"),"crit");
     return act("api/schedule", body);
   }
@@ -409,7 +452,7 @@ function renderDevice(d){
   const ro = S.read_only, paused = isPaused(d.name), q = S.schedule || {};
   let alert = "";
   if(paused && !running){
-    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.end),gb:q.max_dirty_gb})}</span>
+    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.until||"?"),gb:q.max_dirty_gb})}</span>
       <button class="btn" data-dev="${QUIET}">${t("settings_btn")}</button></div>`;
   }else if(d.writeback_percent===0 && !running){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>

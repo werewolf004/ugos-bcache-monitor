@@ -45,6 +45,9 @@ La page **Plage silencieuse** met cette recopie en pause aux heures choisies :
 - **pendant la plage** : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause ;
 - **fin** : vidage rapide, puis retour au `writeback_percent` d'avant.
 
+La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut être désactivé). Une plage
+qui finit après minuit appartient au jour où elle commence : vendredi 21:00 → 06:00 dure jusqu'au samedi matin.
+
 Mesuré sur un RAID5 de 5 disques : cache vidé et recopie en pause, les disques passent de plusieurs écritures
 par seconde à quelques-unes par minute. Le réglage est enregistré dans `data/schedule.json`. L'état est relu
 dans `/sys` toutes les 5 s : après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans
