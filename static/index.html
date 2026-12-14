@@ -116,6 +116,9 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .doc ul{margin:0 0 8px;padding-left:20px}
 .doc h4{font-size:13px;margin:14px 0 4px;color:var(--text)}
 .doc .card .body > h4:first-child{margin-top:0}
+.credit{margin:22px 0 6px;text-align:center;font-size:12px;color:var(--text3)}
+.credit a{color:var(--text2);text-decoration:none;border-bottom:1px dotted var(--text3)}
+.credit a:hover{color:var(--pri);border-color:var(--pri)}
 .cmd{position:relative;margin:4px 0 10px}
 .cmd pre{margin:0;background:var(--side);border:1px solid var(--line);border-radius:8px;padding:10px 90px 10px 12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--text);white-space:pre}
 .cmd .copy{position:absolute;top:6px;right:6px;padding:3px 10px;font-size:12px}
@@ -294,6 +297,8 @@ function sysRows(sys, devName, inDocs){
 
 /* ---- documentation */
 const cmd = txt => `<div class="cmd"><pre>${esc(txt.trim())}</pre><button class="btn copy" data-action="copy" type="button">${t("copy")}</button></div>`;
+const AUTHOR = "werewolf004", REPO_URL = "https://github.com/werewolf004/ugos-bcache-monitor";
+const credit = () => `<p class="credit">bcache monitor ${esc(S.version||"")} · ${t("by")} <a href="https://github.com/${AUTHOR}" target="_blank" rel="noopener">${AUTHOR}</a> · <a href="${REPO_URL}" target="_blank" rel="noopener">GitHub</a> · ${t("license")}</p>`;
 function renderDocs(){
   if($("#docs") && $("#docs").dataset.lang===LANG){ $("#docsLive").innerHTML = sysRows(S.system, null, true); return; } // keep scroll position and selection
   $("#content").innerHTML = `<div id="docs" class="doc" data-lang="${LANG}">
@@ -301,6 +306,7 @@ function renderDocs(){
     <div class="card"><header><h4>${t("d_state")}</h4><span class="small">${t("live")}</span></header>
       <div class="body" id="docsLive">${sysRows(S.system, null, true)}</div></div>
     ${(DOCS[LANG]||DOCS.en)({cmd})}
+    ${credit()}
   </div>`;
 }
 async function copyText(x){
