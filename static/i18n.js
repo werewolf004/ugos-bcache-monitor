@@ -365,3 +365,10 @@ function t(key, p){
 function langSwitch(){
   return `<span class="langs">${Object.keys(LANGS).map(l=>`<button type="button" class="${l===LANG?"on":""}" data-lang="${l}" title="${LANGS[l]}">${l.toUpperCase()}</button>`).join("")}</span>`;
 }
+
+// Credit line shown at the bottom of every page.
+const AUTHOR = "werewolf004", REPO_URL = "https://github.com/werewolf004/ugos-bcache-monitor";
+function creditHTML(version){
+  const a = (href, txt) => `<a href="${href}" target="_blank" rel="noopener">${txt}</a>`;
+  return `bcache monitor${version ? " " + String(version).replace(/[^\w.\-]/g, "") : ""} · ${t("by")} ${a("https://github.com/" + AUTHOR, AUTHOR)} · ${a(REPO_URL, "GitHub")} · ${t("license")}`;
+}

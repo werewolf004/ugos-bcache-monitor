@@ -116,7 +116,7 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .doc ul{margin:0 0 8px;padding-left:20px}
 .doc h4{font-size:13px;margin:14px 0 4px;color:var(--text)}
 .doc .card .body > h4:first-child{margin-top:0}
-.credit{margin:22px 0 6px;text-align:center;font-size:12px;color:var(--text3)}
+.credit{margin:0;padding:10px 16px;text-align:center;font-size:12px;color:var(--text3);border-top:1px solid var(--line)}
 .credit a{color:var(--text2);text-decoration:none;border-bottom:1px dotted var(--text3)}
 .credit a:hover{color:var(--pri);border-color:var(--pri)}
 .cmd{position:relative;margin:4px 0 10px}
@@ -178,6 +178,7 @@ input[type=number]{width:70px;padding:6px 8px;border:1px solid var(--line);borde
     </aside>
     <section class="content" id="content"><div class="empty" id="loading"></div></section>
   </div>
+  <footer class="credit" id="credit"></footer>
 </div>
 
 <div class="modal-bg" id="modal">
@@ -224,6 +225,7 @@ function applyStatic(){
   $("#logout span").textContent = t("logout"); $("#logout").title = t("logout_title");
   $("#mCancel").textContent = t("cancel");
   $("#langBox").innerHTML = langSwitch();
+  $("#credit").innerHTML = creditHTML(S && S.version);
   if($("#loading")) $("#loading").textContent = t("loading");
 }
 
@@ -297,8 +299,6 @@ function sysRows(sys, devName, inDocs){
 
 /* ---- documentation */
 const cmd = txt => `<div class="cmd"><pre>${esc(txt.trim())}</pre><button class="btn copy" data-action="copy" type="button">${t("copy")}</button></div>`;
-const AUTHOR = "werewolf004", REPO_URL = "https://github.com/werewolf004/ugos-bcache-monitor";
-const credit = () => `<p class="credit">bcache monitor ${esc(S.version||"")} · ${t("by")} <a href="https://github.com/${AUTHOR}" target="_blank" rel="noopener">${AUTHOR}</a> · <a href="${REPO_URL}" target="_blank" rel="noopener">GitHub</a> · ${t("license")}</p>`;
 function renderDocs(){
   if($("#docs") && $("#docs").dataset.lang===LANG){ $("#docsLive").innerHTML = sysRows(S.system, null, true); return; } // keep scroll position and selection
   $("#content").innerHTML = `<div id="docs" class="doc" data-lang="${LANG}">
@@ -306,7 +306,6 @@ function renderDocs(){
     <div class="card"><header><h4>${t("d_state")}</h4><span class="small">${t("live")}</span></header>
       <div class="body" id="docsLive">${sysRows(S.system, null, true)}</div></div>
     ${(DOCS[LANG]||DOCS.en)({cmd})}
-    ${credit()}
   </div>`;
 }
 async function copyText(x){
@@ -460,6 +459,7 @@ function navItem(id, label, sub, icon){
 }
 function render(){
   const devs = S.devices || [];
+  if($("#credit").dataset.v !== (S.version||"")){ $("#credit").innerHTML = creditHTML(S.version); $("#credit").dataset.v = S.version||""; }
   $("#logout").hidden = !(S.auth && S.auth.enabled);
   $("#modeBadges").innerHTML = (S.demo?`<span class="badge pri">${t("demo")}</span> `:"") + (S.read_only?`<span class="badge warn">${t("read_only")}</span>`:"");
   const sys = S.system || {};
