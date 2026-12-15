@@ -46,7 +46,9 @@ La page **Plage silencieuse** met cette recopie en pause aux heures choisies :
   (seuil automatique par défaut : 12,5 % du cache SSD, soit 50 Go pour un cache de 400 Go ; une valeur manuelle reste possible) ;
 - **fin** : vidage rapide, puis retour au `writeback_percent` d'avant.
 
-La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut être désactivé). Une plage
+En journée, la recopie peut fonctionner normalement ou rester elle aussi en pause, avec un court vidage toutes les
+N heures (1 à 24) : les disques ne travaillent alors que quelques secondes par intervalle au lieu de gratter
+toutes les 2 à 3 secondes. La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut être désactivé). Une plage
 qui finit après minuit appartient au jour où elle commence : vendredi 21:00 → 06:00 dure jusqu'au samedi matin.
 
 Mesuré sur un RAID5 de 5 disques : cache vidé et recopie en pause, les disques passent de plusieurs écritures

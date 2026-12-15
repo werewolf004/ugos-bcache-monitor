@@ -142,6 +142,11 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .qform .qweek label.check.today{color:var(--pri)}
 .qweek input[type=time]:disabled{opacity:.4}
 .qthr{flex-basis:100%;display:flex;flex-direction:column;gap:8px}
+.qday{flex-basis:100%;display:flex;flex-direction:column;gap:8px;padding-top:4px}
+.qday .qh{font-size:13px;color:var(--text2);font-weight:500}
+.qday label.check{flex-basis:auto}
+.qday .inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.qday input[type=number]{width:64px}
 .qthr .qrow{align-items:center}
 .qthr input[type=number]:disabled{opacity:.6}
 .qthr .warnline{color:var(--warn,#e0a030);font-size:12.5px;max-width:560px}
@@ -208,6 +213,7 @@ const fmtRate = r => !r || r==="0" ? "—" : fmtBytes(parseSize(r))+"/s";
 function parseSize(s){ const m=/^\s*([\d.]+)\s*([kKMGTP]?)/.exec(s||""); if(!m) return null; const p={"":0,k:1,K:1,M:2,G:3,T:4,P:5}[m[2]]; return +m[1]*1024**p; }
 function fmtDur(s){ s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h? `${h} h ${String(m).padStart(2,"0")}` : m? `${m} min ${String(x).padStart(2,"0")} s` : `${x} s`; }
 const fmtTime = ts => new Date(ts*1000).toLocaleTimeString(t("locale"),{hour:"2-digit",minute:"2-digit"});
+const fmtHM = ts => new Date(ts*1000).toLocaleTimeString(t("locale"),{hour:"2-digit",minute:"2-digit"});
 const fmtDT = ts => new Date(ts*1000).toLocaleString(t("locale"),{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});
 
 const ST = {clean:{k:"st_clean",c:"good",i:"✓"}, dirty:{k:"st_dirty",c:"warn",i:"!"},
@@ -339,6 +345,7 @@ function quietSub(){
   const q = S.schedule; if(!q) return "—";
   if(!q.enabled) return t("sub_disabled");
   if(Object.keys(q.paused||{}).length && q.until) return t("sub_paused",{end:q.until});
+  if(Object.keys(q.paused||{}).length && q.day_mode==="interval") return t("sub_interval",{h:q.interval_h});
   if(!q.today || !q.today.on) return t("sub_today_off");
   return t("sub_window",{start:q.today.start,end:q.today.end});
 }
@@ -351,12 +358,13 @@ function quietLive(){
     else if(isPaused(d.name)) st = pill("good","✓",t("q_paused"));
     else if(d.writeback_running==="0") st = pill("warn","!",t("q_stopped"));
     else st = pill("neutral","–",t("q_normal"));
-    return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:thrOf(d.name)}):""}</span></div>`;
+    const nf = !q.in_window && (q.next_flush||{})[d.name];
+    return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:thrOf(d.name)}):""}${nf&&!run?` <span class="small">· ${t("q_next",{at:fmtHM(nf)})}</span>`:""}</span></div>`;
   }).join("");
   const ev = (q.events||[]).slice(0,15);
   return `<div class="kv two">
       <div><span>${t("q_now")}</span><span>${esc(q.now||"—")} <span class="small">(${esc(q.tz||"?")})</span></span></div>
-      <div><span>${t("q_window")}</span><span>${q.enabled ? (q.in_window ? pill("good","✓",t("q_in")) : pill("neutral","–",t("q_out"))) : pill("neutral","–",t("sub_disabled"))}</span></div>
+      <div><span>${t("q_window")}</span><span>${q.enabled ? (q.in_window ? pill("good","✓",t("q_in")) : (q.day_mode==="interval" ? pill("good","✓",t("q_out_interval",{h:q.interval_h})) : pill("neutral","–",t("q_out")))) : pill("neutral","–",t("sub_disabled"))}</span></div>
       ${rows}
     </div>
     <h4 style="margin:16px 0 6px;font-size:13px">${t("q_log")}</h4>
@@ -383,6 +391,13 @@ function renderQuiet(){
           <input type="time" class="qDayStart" data-i="${i}" value="${esc(d.start)}" ${d.on?"":"disabled"}>
           <input type="time" class="qDayEnd" data-i="${i}" value="${esc(d.end)}" ${d.on?"":"disabled"}>`).join("")}
           <span class="small hint">${t("q_week_hint")}</span>
+        </div>
+        <div class="qday">
+          <span class="qh">${t("q_daytime")}</span>
+          <label class="check"><input type="radio" name="qDay" value="normal" ${q.day_mode!=="interval"?"checked":""}> ${t("q_day_normal")}</label>
+          <div class="inline"><label class="check"><input type="radio" name="qDay" value="interval" ${q.day_mode==="interval"?"checked":""}> ${t("q_day_interval")}</label>
+            <input type="number" id="qInt" min="1" max="24" value="${q.interval_h||1}"> <span>${t("q_hours")}</span></div>
+          <span class="small" style="max-width:560px">${t("q_day_hint")}</span>
         </div>
         <div class="qthr">
           <label class="check"><input type="checkbox" id="qAuto" ${q.auto_threshold!==false?"checked":""}> ${t("q_auto")}</label>
@@ -430,7 +445,10 @@ document.addEventListener("submit", async e=>{
     const days = [...document.querySelectorAll(".qDayOn")].map(c=>{ const i=c.dataset.i;
       return {on:c.checked, start:$(`.qDayStart[data-i="${i}"]`).value, end:$(`.qDayEnd[data-i="${i}"]`).value}; });
     const auto = $("#qAuto").checked;
-    const body = {enabled:$("#qOn").checked, same, auto_threshold:auto};
+    const dayMode = (document.querySelector('input[name="qDay"]:checked')||{}).value || "normal", ih = parseInt($("#qInt").value,10);
+    if(dayMode==="interval" && !(ih>=1 && ih<=24)) return toast(t("q_bad_interval"),"crit");
+    const body = {enabled:$("#qOn").checked, same, auto_threshold:auto, day_mode:dayMode};
+    if(dayMode==="interval") body.interval_h = ih;
     if(!auto) body.max_dirty_gb = parseInt($("#qMax").value,10);
     if(same){ body.start=$("#qStart").value; body.end=$("#qEnd").value; } else body.days = days;
     if((same && (!body.start || !body.end)) || (!same && days.some(d=>d.on && (!d.start || !d.end)))) return toast(t("q_bad_time"),"crit");
@@ -494,7 +512,10 @@ function renderDevice(d){
   const ro = S.read_only, paused = isPaused(d.name), q = S.schedule || {};
   let alert = "";
   if(paused && !running){
-    alert = `<div class="alert info"><span>${t("paused_alert",{end:esc(q.until||"?"),gb:thrOf(d.name)})}</span>
+    const nf = (q.next_flush||{})[d.name];
+    const msg = q.until ? t("paused_alert",{end:esc(q.until),gb:thrOf(d.name)})
+                        : t("paused_alert_interval",{h:q.interval_h,at:nf?fmtHM(nf):"?",gb:thrOf(d.name)});
+    alert = `<div class="alert info"><span>${msg}</span>
       <button class="btn" data-dev="${QUIET}">${t("settings_btn")}</button></div>`;
   }else if(d.writeback_percent===0 && !running){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>

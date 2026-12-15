@@ -49,6 +49,11 @@ en: {
   q_week_hint: "A window that ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs until Saturday morning. Untick a day to keep normal operation that night.",
   sub_today_off: "Off today",
   by: "by", license: "MIT license",
+  q_daytime: "During the day (outside quiet hours)", q_day_normal: "Normal operation (bcache writes back drop by drop: regular seeking)",
+  q_day_interval: "Writeback paused, flush every", q_hours: "hour(s)", q_bad_interval: "Invalid interval (1 to 24 hours)",
+  q_day_hint: "Paused all day too: the drives stay quiet, except for a short flush at each interval (and at the safety threshold). The night always starts with an empty cache.",
+  q_out_interval: "Daytime: flush every {h} h", q_next: "next flush ~{at}", sub_interval: "Paused · flush every {h} h",
+  paused_alert_interval: "<b>Writeback paused</b> (daytime: flush every {h} h, next around {at}): the hard drives stay idle, writes accumulate on the SSD. Immediate flush if they reach {gb} GB.",
   q_auto: "Automatic safety threshold (recommended)",
   q_reco: "Recommended: {gb} GB, i.e. {pct}% of the SSD cache ({size}).",
   q_reco_warn: "Higher than the recommended {gb} GB: the cache could fill up with data waiting to be written before the safety flush starts, and writes would then slow down.",
@@ -61,6 +66,7 @@ en: {
         <li><b>During the window</b>: if dirty data reaches the safety threshold, immediate flush, then paused again. In automatic mode, the threshold is 12.5% of the SSD cache (50 GB for a 400 GB cache).</li>
         <li><b>At the end</b>: fast flush, then back to normal operation.</li>
         <li>The window can be the same every day, or set day by day (a day can also be switched off).</li>
+        <li><b>During the day</b>: normal operation, or writeback paused too with a short flush every N hours. Either way, each night starts with an empty cache.</li>
         <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state. The “Flush cache” button still works during the window.</li>
       </ul>
       <p>While paused, dirty data only exists on the SSD cache (as usual, but for longer): use a mirrored (RAID 1) cache. Settings are stored in <code>/data/schedule.json</code>.</p>`,
@@ -149,6 +155,11 @@ fr: {
   q_week_hint: "Une plage qui finit après minuit appartient au jour où elle commence : vendredi 21:00 → 06:00 dure jusqu'au samedi matin. Décochez un jour pour garder le fonctionnement normal cette nuit-là.",
   sub_today_off: "Pas de plage aujourd'hui",
   by: "par", license: "licence MIT",
+  q_daytime: "En journée (hors plage silencieuse)", q_day_normal: "Fonctionnement normal (bcache recopie au compte-gouttes : grattage régulier)",
+  q_day_interval: "Recopie en pause, vidage toutes les", q_hours: "heure(s)", q_bad_interval: "Intervalle invalide (1 à 24 heures)",
+  q_day_hint: "La journée aussi est en pause : les disques restent au repos, sauf un court vidage à chaque intervalle (et au seuil de sécurité). La nuit commence toujours avec un cache vide.",
+  q_out_interval: "Journée : vidage toutes les {h} h", q_next: "prochain vidage vers {at}", sub_interval: "En pause · vidage toutes les {h} h",
+  paused_alert_interval: "<b>Recopie en pause</b> (journée : vidage toutes les {h} h, prochain vers {at}) : les disques durs restent au repos, les écritures s'accumulent sur le SSD. Vidage immédiat si elles atteignent {gb} Go.",
   q_auto: "Seuil de sécurité automatique (conseillé)",
   q_reco: "Conseillé : {gb} Go, soit {pct} % du cache SSD ({size}).",
   q_reco_warn: "Plus haut que les {gb} Go conseillés : le cache risque de se remplir de données en attente avant le vidage de sécurité, et les écritures ralentiraient.",
@@ -161,6 +172,7 @@ fr: {
         <li><b>Pendant la plage</b> : si les données en attente atteignent le seuil de sécurité, vidage immédiat, puis nouvelle pause. En mode automatique, le seuil vaut 12,5 % du cache SSD (50 Go pour un cache de 400 Go).</li>
         <li><b>À la fin de la plage</b> : vidage rapide, puis retour au fonctionnement normal.</li>
         <li>La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut aussi être désactivé).</li>
+        <li><b>En journée</b> : fonctionnement normal, ou recopie aussi en pause avec un court vidage toutes les N heures. Dans les deux cas, chaque nuit commence avec un cache vide.</li>
         <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état. Le bouton « Vider le cache » reste utilisable pendant la plage.</li>
       </ul>
       <p>Pendant la pause, les données en attente n'existent que sur le cache SSD (comme en temps normal, mais plus longtemps) : utilisez un cache en miroir (RAID 1). Le réglage est enregistré dans <code>/data/schedule.json</code>.</p>`,

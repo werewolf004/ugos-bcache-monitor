@@ -44,6 +44,8 @@ The **Quiet hours** page pauses that writeback at the times you choose:
   (automatic threshold by default: 12.5% of the SSD cache, i.e. 50 GB for a 400 GB cache; a manual value can be set);
 - **end**: fast flush, then back to the previous `writeback_percent`.
 
+During the day, writeback can either run normally or stay paused too, with a short flush every N hours
+(1 to 24): the drives then only work a few seconds per interval instead of seeking every 2-3 seconds.
 The window can be the same every day, or set day by day (a day can be switched off). A window that
 ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs until Saturday morning.
 

@@ -37,7 +37,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -115,14 +115,22 @@ MSG = {
     "same_times_day": ("{day} : l'heure de début et l'heure de fin doivent être différentes.",
                        "{day}: start and end times must be different."),
     "thr_gb": ("{gb} Go", "{gb} GB"),
+    "day_normal": ("", ""),
+    "day_interval": (", journée : vidage toutes les {h} h", ", daytime: flush every {h} h"),
+    "bad_interval": ("L'intervalle doit être un nombre entier d'heures entre 1 et 24.",
+                     "The interval must be a whole number of hours between 1 and 24."),
+    "orig_interval": ("Vidage périodique", "Periodic flush"),
+    "orig_interval_start": ("Pause de journée", "Daytime pause"),
+    "ev_done_interval": ("Cache vidé en {s} s ; recopie en pause, prochain vidage dans {h} h.",
+                         "Cache flushed in {s} s; writeback paused, next flush in {h} h."),
     "thr_auto": ("auto (12,5 % du cache)", "auto (12.5% of the cache)"),
     "day0": ("Lundi", "Monday"), "day1": ("Mardi", "Tuesday"), "day2": ("Mercredi", "Wednesday"),
     "day3": ("Jeudi", "Thursday"), "day4": ("Vendredi", "Friday"), "day5": ("Samedi", "Saturday"),
     "day6": ("Dimanche", "Sunday"),
     "sched_ro": ("Mode lecture seule (BCM_READ_ONLY=1) : la plage silencieuse est indisponible.",
                  "Read-only mode (BCM_READ_ONLY=1): quiet hours are unavailable."),
-    "sched_on": ("Plage silencieuse activée : {start} → {end}.", "Quiet hours enabled: {start} → {end}."),
-    "sched_on_week": ("Plage silencieuse activée, horaires par jour.", "Quiet hours enabled, per-day times."),
+    "sched_on": ("Plage silencieuse activée : {start} → {end}{day}.", "Quiet hours enabled: {start} → {end}{day}."),
+    "sched_on_week": ("Plage silencieuse activée, horaires par jour{day}.", "Quiet hours enabled, per-day times{day}."),
     "sched_off": ("Plage silencieuse désactivée.", "Quiet hours disabled."),
     "flush_started": ("Vidage lancé sur {dev} (restauration à {wp} % à la fin).",
                       "Flush started on {dev} (writeback_percent back to {wp}% when done)."),
@@ -133,8 +141,8 @@ MSG = {
     "cancel_restore": ("Vidage annulé, writeback_percent remis à {wp}.",
                        "Flush cancelled, writeback_percent back to {wp}."),
     "wp_set": ("writeback_percent réglé à {v} sur {dev}.", "writeback_percent set to {v} on {dev}."),
-    "wp_later": ("writeback_percent {v} sera appliqué à la fin de la plage silencieuse.",
-                 "writeback_percent {v} will be applied at the end of quiet hours."),
+    "wp_later": ("writeback_percent {v} sera appliqué à la fin de la pause (plage silencieuse).",
+                 "writeback_percent {v} will be applied when the pause ends (quiet hours)."),
     # quiet hours log
     "orig_manual": ("Vidage manuel", "Manual flush"),
     "orig_schedule_start": ("Début de la plage silencieuse", "Quiet hours start"),
@@ -148,14 +156,14 @@ MSG = {
                        "Cache flushed in {s} s; back to normal (writeback_percent {wp}%)."),
     "ev_sched_err": ("Plage silencieuse : action impossible ({err}). Nouvel essai dans 5 min.",
                      "Quiet hours: action failed ({err}). Retrying in 5 min."),
-    "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb}).",
-                    "Quiet hours enabled ({start} → {end}, threshold {gb})."),
-    "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb}).",
-                     "Quiet hours disabled ({start} → {end}, threshold {gb})."),
-    "ev_sched_on_week": ("Plage silencieuse activée (horaires par jour, seuil {gb}).",
-                         "Quiet hours enabled (per-day times, threshold {gb})."),
-    "ev_sched_off_week": ("Plage silencieuse désactivée (horaires par jour, seuil {gb}).",
-                          "Quiet hours disabled (per-day times, threshold {gb})."),
+    "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb}{day}).",
+                    "Quiet hours enabled ({start} → {end}, threshold {gb}{day})."),
+    "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb}{day}).",
+                     "Quiet hours disabled ({start} → {end}, threshold {gb}{day})."),
+    "ev_sched_on_week": ("Plage silencieuse activée (horaires par jour, seuil {gb}{day}).",
+                         "Quiet hours enabled (per-day times, threshold {gb}{day})."),
+    "ev_sched_off_week": ("Plage silencieuse désactivée (horaires par jour, seuil {gb}{day}).",
+                          "Quiet hours disabled (per-day times, threshold {gb}{day})."),
 }
 
 
@@ -328,6 +336,8 @@ HISTORY = {}
 PAUSE_RESTORE = {}  # device paused by quiet hours -> writeback_percent to restore at the end
 EVENTS = collections.deque(maxlen=40)
 SCHED_RETRY = {}  # device -> time of the last failure (wait 5 min before retrying)
+LAST_FLUSH = {}   # device -> end of the last flush (daytime "interval" mode counts from there)
+PREV_IN = {}      # device -> were we in the quiet hours window at the previous tick
 
 
 def log_event(name, key, **kw):
@@ -380,6 +390,7 @@ def cancel_flush(name):
             raise AppError("no_flush")
         _settle(name, job)
         job.update(status="cancelled", ended=time.time())
+        LAST_FLUSH[name] = job["ended"]
         return dict(job)
 
 
@@ -399,26 +410,42 @@ def set_writeback(name, value):
 
 def schedule_tick(name, d, now):
     """Quiet hours, called every 5 s with LOCK. The state is read back from /sys every time, so after a
-    restart of the container (or of the NAS) the schedule puts itself back in the right state."""
+    restart of the container (or of the NAS) the schedule puts itself back in the right state.
+    Night (window): paused, flush only at the safety threshold. Day: normal operation, or, in "interval"
+    mode, paused too with a flush every interval_h hours. Entering the window always starts from an empty
+    cache."""
     job = JOBS.get(name)
     if job and job["status"] == "running":
         return
     if now - SCHED_RETRY.get(name, 0) < 300:
         return
     paused = d["writeback_running"] == "0"
+    dirty = d["dirty_bytes"]
     cfg = SCHED.cfg
+    inw = SCHED.in_window()
+    entering = inw and PREV_IN.get(name) is False
+    PREV_IN[name] = inw
     try:
         if not cfg["enabled"]:
             if paused and name in PAUSE_RESTORE:
                 _start_flush(name, "schedule_off")
-        elif SCHED.in_window():
+        elif SCHED.wants_pause():
             if paused and name not in PAUSE_RESTORE:  # pause found again after a container restart
                 wp = d["writeback_percent"]
                 PAUSE_RESTORE[name] = wp if wp and wp > 0 else DEFAULT_WP
+            LAST_FLUSH.setdefault(name, now)
             if not paused:
-                _start_flush(name, "schedule_start")
-            elif d["dirty_bytes"] is not None and d["dirty_bytes"] >= SCHED.threshold_gb(d) * UNITS["G"]:
+                _start_flush(name, "schedule_start" if inw else "interval_start")
+            elif dirty is not None and dirty >= SCHED.threshold_gb(d) * UNITS["G"]:
                 _start_flush(name, "safety")
+            elif entering:  # night starts: flush what the day left, so the night starts at 0
+                if dirty is not None and dirty > DONE_BYTES:
+                    _start_flush(name, "schedule_start")
+            elif not inw and now - LAST_FLUSH[name] >= cfg["interval_h"] * 3600:
+                if dirty is not None and dirty > DONE_BYTES:
+                    _start_flush(name, "interval")
+                else:
+                    LAST_FLUSH[name] = now  # nothing to write: just restart the count
         elif paused:
             _start_flush(name, "schedule_end")
     except AppError as e:
@@ -447,10 +474,13 @@ def monitor_loop():
                         try:
                             _settle(name, job)
                             job.update(status="done", ended=now)
+                            LAST_FLUSH[name] = now
                             if job["origin"] != "manual" or job["then"] == "pause":
                                 dur = int(now - job["started"])
-                                if job["then"] == "pause":
+                                if job["then"] == "pause" and SCHED.in_window():
                                     log_event(name, "ev_done_pause", s=dur, end=SCHED.current_end() or "?")
+                                elif job["then"] == "pause":
+                                    log_event(name, "ev_done_interval", s=dur, h=SCHED.cfg["interval_h"])
                                 else:
                                     log_event(name, "ev_done_normal", s=dur, wp=job["restore"])
                         except AppError as e:
@@ -769,7 +799,8 @@ class Schedule:
     """Quiet hours. Either the same window every day ("same"), or one window per weekday ("days", Monday
     first, each one can be switched off). A window that crosses midnight belongs to the day it starts:
     Friday 21:00 -> 06:00 runs from Friday evening to Saturday morning."""
-    DEFAULT = {"enabled": False, "same": True, "start": "21:00", "end": "06:00", "days": None, "auto_threshold": True, "max_dirty_gb": 50}
+    DEFAULT = {"enabled": False, "same": True, "start": "21:00", "end": "06:00", "days": None, "auto_threshold": True, "max_dirty_gb": 50,
+               "day_mode": "normal", "interval_h": 1}
 
     def __init__(self):
         self.cfg = dict(self.DEFAULT)
@@ -820,7 +851,8 @@ class Schedule:
         return self.current_end() is not None
 
     def wants_pause(self):
-        return self.cfg["enabled"] and self.in_window()
+        """Writeback paused: during the window, and all day long in "interval" mode."""
+        return self.cfg["enabled"] and (self.in_window() or self.cfg["day_mode"] == "interval")
 
     def update(self, body):
         cfg = dict(self.cfg)
@@ -843,6 +875,15 @@ class Schedule:
             if not all(isinstance(d.get(k), str) and HHMM_RE.match(d[k]) for d in days for k in ("start", "end")):
                 raise AppError("bad_time")
             cfg["days"] = [{"on": d["on"], "start": d["start"], "end": d["end"]} for d in days]
+        if "day_mode" in body:
+            if body["day_mode"] not in ("normal", "interval"):
+                raise AppError("bad_request", 400)
+            cfg["day_mode"] = body["day_mode"]
+        if "interval_h" in body:
+            v = body["interval_h"]
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 24:
+                raise AppError("bad_interval")
+            cfg["interval_h"] = v
         if "max_dirty_gb" in body:
             v = body["max_dirty_gb"]
             if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 10000:
@@ -884,9 +925,10 @@ class Schedule:
         """(message key, kwargs) describing the settings: same window every day, or per weekday."""
         c = self.cfg
         gb = {"$k": "thr_auto"} if c["auto_threshold"] else {"$k": "thr_gb", "$kw": {"gb": c["max_dirty_gb"]}}
+        day = {"$k": "day_interval", "$kw": {"h": c["interval_h"]}} if c["day_mode"] == "interval" else {"$k": "day_normal"}
         if c["same"]:
-            return key, {"start": c["start"], "end": c["end"], "gb": gb}
-        return key + "_week", {"gb": gb}
+            return key, {"start": c["start"], "end": c["end"], "gb": gb, "day": day}
+        return key + "_week", {"gb": gb, "day": day}
 
     def status(self, lang):
         with LOCK:
@@ -897,6 +939,8 @@ class Schedule:
                 "in_window": self.in_window(), "until": self.current_end(),
                 "today": {"on": on, "start": st, "end": en}, "paused": paused,
                 "thresholds": self.thresholds(), "safety_ratio": SAFETY_RATIO,
+                "next_flush": {k: LAST_FLUSH[k] + self.cfg["interval_h"] * 3600 for k in paused
+                               if k in LAST_FLUSH and self.cfg["day_mode"] == "interval"},
                 "events": [[t, n_, tr(lang, k, kw)] for t, n_, k, kw in reversed(EVENTS)]}
 
 
