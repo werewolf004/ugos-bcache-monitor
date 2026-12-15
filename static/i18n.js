@@ -71,7 +71,7 @@ en: {
       </ul>
       <p>While paused, dirty data only exists on the SSD cache (as usual, but for longer): use a mirrored (RAID 1) cache. Settings are stored in <code>/data/schedule.json</code>.</p>`,
   orig_manual: "Manual flush", orig_schedule_start: "Quiet hours start", orig_schedule_end: "Quiet hours end",
-  orig_safety: "Safety threshold reached", orig_schedule_off: "Quiet hours disabled",
+  orig_safety: "Safety threshold reached", orig_schedule_off: "Quiet hours disabled", orig_interval: "Periodic flush", orig_interval_start: "Daytime pause",
   // device page
   disks: "Drives", cache: "cache",
   paused_alert: "<b>Writeback paused</b> (quiet hours until {end}): the hard drives stay idle, writes accumulate on the SSD. Immediate flush if they reach {gb} GB.",
@@ -177,7 +177,7 @@ fr: {
       </ul>
       <p>Pendant la pause, les données en attente n'existent que sur le cache SSD (comme en temps normal, mais plus longtemps) : utilisez un cache en miroir (RAID 1). Le réglage est enregistré dans <code>/data/schedule.json</code>.</p>`,
   orig_manual: "Vidage manuel", orig_schedule_start: "Début de la plage silencieuse", orig_schedule_end: "Fin de la plage silencieuse",
-  orig_safety: "Seuil de sécurité atteint", orig_schedule_off: "Plage silencieuse désactivée",
+  orig_safety: "Seuil de sécurité atteint", orig_schedule_off: "Plage silencieuse désactivée", orig_interval: "Vidage périodique", orig_interval_start: "Pause de journée",
   disks: "Disques", cache: "cache",
   paused_alert: "<b>Recopie en pause</b> (plage silencieuse jusqu'à {end}) : les disques durs restent au repos, les écritures s'accumulent sur le SSD. Vidage immédiat si elles atteignent {gb} Go.",
   settings_btn: "Réglages",
