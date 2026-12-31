@@ -13,6 +13,7 @@ et définir une **plage silencieuse** pour que les disques durs arrêtent de gra
 - **Plage silencieuse** : met en pause la recopie vers les disques durs aux heures choisies (voir plus bas).
 - **Protection en cas de panne d'un SSD du cache** : si un SSD du cache en RAID 1 lâche, la plage silencieuse est suspendue et le cache est gardé vide.
 - **Activité des disques durs** : écritures, lectures et synchros par minute et par disque, et si elles viennent de ce volume.
+- **Notifications** (email, Discord, Home Assistant ou tout webhook) pour les quelques évènements qui demandent votre attention.
 - Réglage de `writeback_percent` (1 à 40, limite du noyau).
 - Vérification noatime des volumes, et page Documentation intégrée avec des commandes à copier pour vérifier et annuler chaque modification.
 - Page de connexion web (compatible avec les gestionnaires de mots de passe), interface en français et en anglais.
@@ -73,6 +74,25 @@ toutes les 5 s dans `/sys/block/md*/md/`. Quand un SSD manque, ou pendant la rec
 
 Un cache avec un seul SSD affiche un avertissement, mais la plage silencieuse reste disponible. Cet outil ne remplace pas
 les alertes du Gestionnaire de stockage d'UGOS, et il ne surveille pas le RAID des disques durs.
+
+## Notifications
+
+Elles se règlent dans la page **Notifications** : choisir un service, remplir ses réglages, enregistrer, puis **Envoyer un test**.
+
+| Service | Réglages |
+|---|---|
+| Email | votre serveur SMTP, port, chiffrement (SSL/TLS, STARTTLS ou aucun), utilisateur, mot de passe, expéditeur, destinataire(s) |
+| Discord | l'URL d'un webhook de salon |
+| Webhook | toute adresse `http(s)` : reçoit un POST JSON avec `title`, `message`, `device`, `event`, `level`, `time` |
+
+Un message est envoyé quand un SSD du cache manque (puis quand le RAID est réparé), quand le seuil de sécurité est atteint
+(un par heure au plus), quand un vidage échoue ou dure encore après 2 heures, et quand la plage silencieuse ne peut pas être
+appliquée (un toutes les 6 heures au plus). Les vidages normaux n'envoient rien.
+
+Pour Home Assistant, la page montre une automatisation à copier. Les réglages sont enregistrés dans
+`data/notify.json`. Le mot de passe SMTP y est gardé **en clair** (l'application doit pouvoir le relire) : protégez ce
+dossier et préférez un mot de passe d'application, que Gmail, Outlook et iCloud demandent souvent de toute façon. Il n'est
+plus jamais affiché. Si le conteneur ou le NAS est arrêté, aucun message ne peut partir.
 
 ## Installation
 
@@ -192,6 +212,9 @@ rest_command:
 Pratique avant d'éteindre le NAS : lancer `rest_command.vider_cache_ssd`, puis attendre `state == clean`.
 
 ## Bon à savoir
+- Le journal (100 derniers évènements) est gardé dans `data/events.json` et survit à un redémarrage.
+- Docker affiche le conteneur `unhealthy` si la page ne répond pas **ou** si la surveillance est bloquée depuis une minute.
+  Docker ne le relance pas de lui-même : redémarrez-le à la main.
 - Les valeurs écrites dans `/sys` sont perdues au redémarrage : UGOS réapplique les siennes.
 - Ne jamais retirer ou désactiver le cache autrement que par le Gestionnaire de stockage d'UGOS.
 - La page **Documentation** intégrée liste chaque modification que l'outil peut faire, comment la vérifier et comment l'annuler.

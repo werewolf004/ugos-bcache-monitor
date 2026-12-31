@@ -124,6 +124,10 @@ code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;background:var(
 .cmd{position:relative;margin:4px 0 10px}
 .cmd pre{margin:0;background:var(--side);border:1px solid var(--line);border-radius:8px;padding:10px 90px 10px 12px;overflow-x:auto;font:12.5px/1.5 ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--text);white-space:pre}
 .cmd .copy{position:absolute;top:6px;right:6px;padding:3px 10px;font-size:12px}
+.pwform select{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
+.pwform label[hidden],.nhelp[hidden],.alert[hidden]{display:none}
+.pwform .mail:not([hidden]){display:flex;flex-direction:column;gap:12px}
+.pwform .row{display:flex;gap:10px;flex-wrap:wrap}
 .pwform{display:flex;flex-direction:column;gap:12px;max-width:380px}
 .pwform label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--text2)}
 .pwform input{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--win);color:var(--text);font:inherit}
@@ -248,14 +252,17 @@ async function refresh(){
   }catch(e){ setConn(false); }
 }
 function setConn(ok){ const c=$("#conn"); c.classList.toggle("off",!ok); c.querySelector("span").textContent = ok? t("connected") : t("disconnected"); }
-async function act(path, body){
+async function act(path, body){ // true if the server accepted
+  let ok = false;
   try{
     const r = await fetch(path,{method:"POST",headers:HDR(),body:JSON.stringify(body)});
     if(r.status===401){ location.replace("login"); return; }
     const j = await r.json().catch(()=>({}));
+    ok = r.ok;
     toast(r.ok ? (j.message||"OK") : (j.error||t("err_status",{s:r.status})), r.ok?"good":"crit");
   }catch(e){ toast(t("net_error"),"crit"); }
-  refresh();
+  await refresh();
+  return ok;
 }
 function toast(msg, cls){ const x=$("#toast"); x.textContent=msg; x.className="toast "+cls; x.style.display="block"; clearTimeout(x._h); x._h=setTimeout(()=>x.style.display="none",4000); }
 
@@ -282,6 +289,71 @@ function renderSecurity(){
         <p class="small" style="margin:0">${t("pw_help",{n:a.min_length||10})}</p>
         <div><button class="btn primary" type="submit" ${a.enabled?"":"disabled"}>${t("save")}</button></div>
       </form></div></div>`;
+}
+
+/* ---- notifications page */
+const NOTIF = "__notify";
+const NTYPES = ["off","email","discord","webhook"];
+const SMTP_PORT = {ssl:"465", starttls:"587", none:"25"};
+const HA_WEBHOOK = `automation:
+  - alias: "SSD cache alert"
+    triggers:
+      - trigger: webhook
+        webhook_id: "CHANGE-ME-long-random-text"
+        allowed_methods: [POST]
+        local_only: true
+    actions:
+      - action: notify.notify
+        data:
+          title: "{{ trigger.json.title }}"
+          message: "{{ trigger.json.message }}"`;
+function notifyLive(){
+  const n = S.notify||{}, l = n.last, on = n.type && n.type!=="off";
+  return `<div class="kv">
+      <div><span>${t("n_service")}</span><span>${on ? pill("good","✓",t("n_t_"+n.type)) : pill("neutral","–",t("n_t_off"))}</span></div>
+      <div><span>${t("n_server")}</span><span>${on ? esc(n.host) : "—"}</span></div>
+      <div><span>${t("n_last")}</span><span>${!l ? "—" : `${fmtDT(l.time)} ${l.ok ? pill("good","✓",t("n_ok")) : pill("crit","!",esc(l.error))}`}</span></div>
+    </div>`;
+}
+function notifyFields(){ // show only what the selected service needs
+  const v = $("#nType").value, n = S.notify||{}, same = v===n.type;
+  $("#nUrlRow").hidden = v==="off" || v==="email";
+  $("#nUrl").placeholder = same ? t("n_keep") : {discord:"https://discord.com/api/webhooks/…", webhook:"http://homeassistant.local:8123/api/webhook/…"}[v]||"";
+  $("#nPass").placeholder = same && n.smtp && n.smtp.has_password ? t("n_keep") : "";
+  $("#nClear").hidden = v!=="email" || $("#nSec").value!=="none";
+  document.querySelectorAll(".nhelp").forEach(e=>e.hidden = e.dataset.t!==v);
+}
+function renderNotify(){
+  if($("#nForm") && $("#nForm").dataset.lang===LANG){ $("#nLive").innerHTML = notifyLive(); $("#nTest").disabled = (S.notify||{}).type==="off"; return; } // keep what is being typed
+  const n = S.notify||{type:"off"}, m = n.smtp||{host:"",port:"465",security:"ssl",user:"",from:"",to:""};
+  const inp = (id,label,val,extra="")=>`<label>${t(label)}<input id="${id}" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="300" value="${esc(val)}" ${extra}></label>`;
+  $("#content").innerHTML = `
+    <div class="head"><div><h2>${t("n_title")}</h2><p>${t("n_sub")}</p></div></div>
+    <div class="card"><header><h4>${t("n_state")}</h4><span class="small">${t("live")}</span></header><div class="body" id="nLive">${notifyLive()}</div></div>
+    <div class="card"><header><h4>${t("q_settings")}</h4></header><div class="body">
+      <form id="nForm" class="pwform" data-lang="${LANG}" autocomplete="off">
+        <label>${t("n_service")}<select id="nType">${NTYPES.map(x=>`<option value="${x}" ${x===n.type?"selected":""}>${t("n_t_"+x)}</option>`).join("")}</select></label>
+        <label id="nUrlRow">${t("n_url")}<input id="nUrl" type="text" inputmode="url" spellcheck="false" autocomplete="off" maxlength="1000"></label>
+        <div class="mail nhelp" data-t="email">
+          ${inp("nHost","n_host",m.host,'placeholder="smtp.example.com"')}
+          <label>${t("n_security")}<select id="nSec">${["ssl","starttls","none"].map(x=>`<option value="${x}" ${x===m.security?"selected":""}>${t("n_sec_"+x)}</option>`).join("")}</select></label>
+          ${inp("nPort","n_port",m.port,'inputmode="numeric"')}
+          ${inp("nUser","n_user",m.user)}
+          <label>${t("n_pass")}<input id="nPass" type="password" autocomplete="new-password" maxlength="300"></label>
+          ${inp("nFrom","n_from",m.from,`placeholder="${esc(t("n_from_ph"))}"`)}
+          ${inp("nTo","n_to",m.to)}
+          <p class="small" style="margin:0">${t("n_help_email")}</p>
+        </div>
+        <div class="alert crit" id="nClear" hidden><span>${t("n_clear")}</span></div>
+        <p class="small nhelp" data-t="discord" style="margin:0">${t("n_help_discord")}</p>
+        <p class="small nhelp" data-t="webhook" style="margin:0">${t("n_help_webhook")}</p>
+        <div class="row"><button class="btn primary" type="submit">${t("save")}</button>
+          <button class="btn" type="button" id="nTest" data-action="ntest" ${n.type==="off"?"disabled":""}>${t("n_test")}</button></div>
+      </form>
+      <div class="nhelp" data-t="webhook" style="margin-top:14px"><p class="small" style="margin:0 0 6px">${t("n_ha")}</p>${cmd(HA_WEBHOOK)}</div>
+    </div></div>
+    <div class="card doc"><header><h4>${t("n_when")}</h4></header><div class="body">${t("n_when_html")}</div></div>`;
+  notifyFields();
 }
 
 /* ---- system checks (noatime) */
@@ -337,6 +409,7 @@ function raidAlert(d){
   const then = S.schedule && S.schedule.enabled ? t("raid_protect") : d.dirty_bytes>S.flush_done_bytes ? t("raid_flush_now") : "";
   return `<div class="alert crit"><span>${what}${now} ${then}</span></div>`;
 }
+const monitorAlert = () => S.monitor_ok===false ? `<div class="alert crit"><span>${t("monitor_alert")}</span></div>` : "";
 const originLabel = o => t("orig_"+o);
 const thrOf = name => ((S.schedule||{}).thresholds||{})[name] ?? (S.schedule||{}).max_dirty_gb;
 function recoInfo(){ // smallest cache among the volumes: the recommended threshold must fit all of them
@@ -376,8 +449,8 @@ function quietLive(){
     const nf = !q.in_window && (q.next_flush||{})[d.name];
     return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:thrOf(d.name)}):""}${nf&&!run?` <span class="small">· ${t("q_next",{at:fmtHM(nf)})}</span>`:""}</span></div>`;
   }).join("");
-  const ev = (q.events||[]).slice(0,15);
-  return `${(S.devices||[]).filter(raidBad).map(raidAlert).join("")}<div class="kv two">
+  const ev = (q.events||[]).slice(0,30);
+  return `${monitorAlert()}${(S.devices||[]).filter(raidBad).map(raidAlert).join("")}<div class="kv two">
       <div><span>${t("q_now")}</span><span>${esc(q.now||"—")} <span class="small">(${esc(q.tz||"?")})</span></span></div>
       <div><span>${t("q_window")}</span><span>${q.enabled ? (q.in_window ? pill("good","✓",t("q_in")) : (q.day_mode==="interval" ? pill("good","✓",t("q_out_interval",{h:q.interval_h})) : pill("neutral","–",t("q_out")))) : pill("neutral","–",t("sub_disabled"))}</span></div>
       ${rows}
@@ -431,6 +504,11 @@ function renderQuiet(){
 
 document.addEventListener("input", e=>{ if(e.target.id==="qMax") $("#qThrHint").innerHTML = thrHint(); });
 document.addEventListener("change", e=>{
+  if(e.target.id==="nType") notifyFields();
+  if(e.target.id==="nSec"){ // follow the usual port, unless a custom one was typed
+    if(["", ...Object.values(SMTP_PORT)].includes($("#nPort").value.trim())) $("#nPort").value = SMTP_PORT[e.target.value];
+    notifyFields();
+  }
   if(e.target.id==="qSame"){
     const same = e.target.checked;
     if(!same){ // first time per-day: start from the common window
@@ -470,6 +548,18 @@ document.addEventListener("submit", async e=>{
     if(!auto && !(body.max_dirty_gb>=1)) return toast(t("q_invalid"),"crit");
     return act("api/schedule", body);
   }
+  if(e.target.id==="nForm"){
+    const type = $("#nType").value, mail = type==="email";
+    const body = mail ? {type, host:$("#nHost").value, port:$("#nPort").value, security:$("#nSec").value, user:$("#nUser").value,
+      password:$("#nPass").value, from:$("#nFrom").value, to:$("#nTo").value} : {type, url:$("#nUrl").value.trim()};
+    if(type!=="off" && !mail && !body.url && type!==(S.notify||{}).type) return toast(t("n_need_url"),"crit");
+    if(await act("api/notify", body)){
+      $("#nUrl").value = $("#nPass").value = "";
+      const m = (S.notify||{}).smtp; if(mail && m){ $("#nFrom").value = m.from; $("#nTo").value = m.to; }
+      notifyFields();
+    }
+    return;
+  }
   if(e.target.id!=="pwForm") return;
   const cur=$("#pwCur").value, nw=$("#pwNew").value, cf=$("#pwConf").value, min=(S.auth||{}).min_length||10;
   if(nw.length<min) return toast(t("min_chars",{n:min}),"crit");
@@ -499,11 +589,13 @@ function render(){
   const sysWarn = sys.visible && (sys.mounts.some(m=>m.atime!=="noatime") || !(sys.noatime_service && sys.noatime_service.installed && sys.noatime_service.enabled));
   const extraNav = `<div class="navsep"></div>`
     + navItem(QUIET, t("nav_quiet"), esc(quietSub()), '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>')
+    + navItem(NOTIF, t("nav_notify"), S.notify&&S.notify.type!=="off" ? (S.notify.last&&!S.notify.last.ok ? t("sub_n_fail") : t("n_t_"+S.notify.type)) : t("sub_n_off"),
+        '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7 2.5 7h-17S6 15 6 9z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>')
     + navItem(SEC, t("nav_security"), S.auth&&S.auth.enabled&&S.auth.source!=="file"?t("sub_pw_change"):t("sub_pw"),
         '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>')
     + navItem(DOC, t("nav_docs"), sysWarn?t("sub_check"):t("sub_docs"),
         '<path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5z"/><path d="M4 19.5A1.5 1.5 0 0 0 5.5 21H20v-3M8 7h8M8 11h6"/>');
-  const special = current===SEC || current===DOC || current===QUIET;
+  const special = current===SEC || current===DOC || current===QUIET || current===NOTIF;
   if(!special && !devs.find(d=>d.name===current)) current = devs.length ? devs[0].name : DOC;
   $("#nav").innerHTML = devs.map(d=>{
     const job = S.jobs[d.name];
@@ -515,6 +607,7 @@ function render(){
   if(current===SEC) return renderSecurity();
   if(current===DOC) return renderDocs();
   if(current===QUIET) return renderQuiet();
+  if(current===NOTIF) return renderNotify();
   if(!devs.length){ $("#content").innerHTML = `<div class="empty">${t("no_dev")}</div>`; return; }
   renderDevice(devs.find(d=>d.name===current));
 }
@@ -536,7 +629,7 @@ function renderDevice(d){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>
       ${ro?"":`<button class="btn" data-action="restore">${t("restore_btn",{wp:S.default_writeback_percent})}</button>`}</div>`;
   }
-  alert = raidAlert(d) + alert;
+  alert = monitorAlert() + raidAlert(d) + alert;
   if(d.cache_mode && d.cache_mode!=="writeback") alert += `<div class="alert"><span>${t("mode_alert",{mode:esc(modeLabel(d.cache_mode))})}</span></div>`;
   if(d.state==="inconsistent") alert += `<div class="alert crit"><span>${t("inconsistent_alert")}</span></div>`;
 
@@ -682,7 +775,7 @@ $("#mOk").addEventListener("click", ()=>{ const a = modalAction; closeModal(); a
 document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeModal(); });
 
 document.addEventListener("click", e=>{
-  const lb = e.target.closest("[data-lang]");
+  const lb = e.target.closest("button[data-lang]");
   if(lb){ setLang(lb.dataset.lang); applyStatic(); if(S){ setConn(true); render(); } refresh(); return; }
   const nav = e.target.closest("[data-dev]");
   if(nav){ current = nav.dataset.dev; localStorage.setItem("bcm.dev", current); hoverX=null; render(); return; }
@@ -711,6 +804,7 @@ document.addEventListener("click", e=>{
       openModal(t("m_cancel_title"), `<p>${d.after_flush==="pause" ? t("m_cancel_pause") : d.after_flush==="protect" ? t("m_cancel_protect") : t("m_cancel_restore",{wp:S.jobs[d.name].restore})}</p>`,
         t("m_cancel_btn"), ()=>act("api/cancel",{device:d.name}));
       break;
+    case "ntest": b.disabled = true; act("api/notify/test",{}).finally(()=>{ if($("#nTest")) $("#nTest").disabled = (S.notify||{}).type==="off"; }); break;
     case "restore": act("api/writeback",{device:d.name,value:S.default_writeback_percent}); break;
     case "setwp": {
       const v = parseInt($("#wpInput").value,10);

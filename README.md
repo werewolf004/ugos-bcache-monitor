@@ -13,6 +13,7 @@ A small web interface to **monitor** the SSD cache (bcache) of a UGREEN NAS, **f
 - **Quiet hours**: pauses writeback to the hard drives at set times (see below).
 - **Cache SSD failure protection**: if an SSD of the RAID 1 cache fails, quiet hours are suspended and the cache is kept empty.
 - **Hard drive activity**: writes, reads and syncs per minute and per drive, and whether they come from this volume.
+- **Notifications** (email, Discord, Home Assistant or any webhook) for the few events that need attention.
 - `writeback_percent` setting (1 to 40, the kernel limit).
 - noatime check of the volumes, and a built-in documentation page with copyable commands to check and undo every change.
 - Web sign-in page (works with password managers), English and French interface.
@@ -71,6 +72,24 @@ read every 5 s from `/sys/block/md*/md/`. When an SSD is missing, or while its r
 
 A cache with a single SSD gets a warning, but quiet hours stay available. This tool does not replace the alerts of the
 UGOS Storage Manager, and it does not watch the RAID of the hard drives.
+
+## Notifications
+
+Set them in the **Notifications** page: choose a service, fill in its settings, save, then **Send a test**.
+
+| Service | Settings |
+|---|---|
+| Email | your SMTP server, port, encryption (SSL/TLS, STARTTLS or none), user name, password, sender, recipient(s) |
+| Discord | the URL of a channel webhook |
+| Webhook | any `http(s)` address: receives a JSON POST with `title`, `message`, `device`, `event`, `level`, `time` |
+
+A message is sent when a cache SSD is missing (then when the RAID is repaired), when the safety threshold is reached
+(once an hour at most), when a flush fails or is still running after 2 hours, and when quiet hours cannot be applied
+(once every 6 hours at most). Normal flushes send nothing.
+
+For Home Assistant, the page shows an automation to copy. The settings are stored in `data/notify.json`. The SMTP password
+is kept there **in clear text** (the application must be able to read it), so protect this folder and prefer an app
+password: Gmail, Outlook and iCloud often require one anyway. It is never displayed again. If the container or the NAS is stopped, no message can be sent.
 
 ## Installation
 
@@ -190,6 +209,9 @@ rest_command:
 Handy before shutting the NAS down: call `rest_command.flush_ssd_cache`, then wait for `state == clean`.
 
 ## Good to know
+- The event log (last 100 events) is kept in `data/events.json` and survives a restart.
+- Docker shows the container as `unhealthy` if the page does not answer **or** if the monitoring has been stuck for a
+  minute. Docker does not restart it by itself: restart it by hand.
 - Values written to `/sys` are lost on reboot: UGOS applies its own again.
 - Never remove or disable the cache other than through the UGOS Storage Manager.
 - The built-in **Documentation** page lists every change this tool can make, how to check it and how to undo it.

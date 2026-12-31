@@ -26,6 +26,9 @@ If the RAID of the cache SSDs is degraded, dirty data has no second copy any mor
 and the cache is kept as empty as possible until the RAID is healthy again.
 
 When the container stops, writeback goes back to normal, because nobody watches the safety threshold any more.
+Notifications (optional, set in the UI, stored in /data/notify.json): email, Discord or any webhook (Home
+Assistant), for the few events that need attention.
+
 /data/state.json remembers what was changed, so the next start can pick up where it left off.
 """
 import base64
@@ -34,19 +37,28 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import random
 import re
 import secrets
 import signal
+import smtplib
+import socket
+import ssl
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -175,6 +187,41 @@ MSG = {
                       "Cache flushed in {s} s; writeback paused until {end}."),
     "ev_done_normal": ("Cache vidé en {s} s ; fonctionnement normal (writeback_percent {wp} %).",
                        "Cache flushed in {s} s; back to normal (writeback_percent {wp}%)."),
+    "ev_flush_error": ("Le vidage a échoué : {err}", "The flush failed: {err}"),
+    "ev_flush_long": ("Le vidage dure depuis plus de {h} h et n'est pas terminé ({size} en attente).",
+                      "The flush has been running for more than {h} h and is not finished ({size} dirty)."),
+    # notifications
+    "nt_saved": ("Notifications enregistrées.", "Notifications saved."),
+    "nt_off": ("Notifications désactivées.", "Notifications disabled."),
+    "nt_not_set": ("Enregistrez d'abord vos réglages.", "Save your settings first."),
+    "nt_bad_url": ("Adresse invalide : elle doit commencer par http:// ou https://.",
+                   "Invalid address: it must start with http:// or https://."),
+    "nt_bad_host": ("Serveur SMTP invalide (exemple : smtp.exemple.com).", "Invalid SMTP server (example: smtp.example.com)."),
+    "nt_bad_port": ("Port invalide (1 à 65535).", "Invalid port (1 to 65535)."),
+    "nt_bad_from": ("Adresse de l'expéditeur invalide.", "Invalid sender address."),
+    "nt_bad_to": ("Adresse du destinataire invalide.", "Invalid recipient address."),
+    "nt_bad_login": ("Utilisateur ou mot de passe invalide : les accents ne sont pas acceptés.",
+                     "Invalid user name or password: accented characters are not accepted."),
+    "nt_need_password": ("Saisissez le mot de passe de ce compte.", "Enter the password of this account."),
+    "nt_err_auth": ("utilisateur ou mot de passe refusé par le serveur", "user name or password refused by the server"),
+    "nt_err_to": ("destinataire refusé par le serveur", "recipient refused by the server"),
+    "nt_err_from": ("expéditeur refusé par le serveur", "sender refused by the server"),
+    "nt_err_support": ("le serveur ne propose pas ce chiffrement ou cette connexion",
+                       "the server does not offer this encryption or sign-in"),
+    "nt_err_cert": ("certificat du serveur refusé ({why})", "server certificate rejected ({why})"),
+    "nt_err_tls": ("échec du chiffrement : vérifiez le port et le type (SSL/TLS ou STARTTLS)",
+                   "encryption failed: check the port and the type (SSL/TLS or STARTTLS)"),
+    "nt_err_closed": ("connexion coupée par le serveur : vérifiez le port et le chiffrement",
+                      "connection closed by the server: check the port and the encryption"),
+    "nt_err_timeout": ("le serveur ne répond pas : vérifiez l'adresse, le port et le chiffrement",
+                       "no answer from the server: check the address, the port and the encryption"),
+    "nt_err_dns": ("serveur introuvable : vérifiez son nom", "server not found: check its name"),
+    "nt_err_refused": ("connexion refusée : vérifiez l'adresse et le port", "connection refused: check the address and the port"),
+    "nt_bad_discord": ("Adresse Discord invalide : elle doit commencer par https://discord.com/api/webhooks/.",
+                       "Invalid Discord address: it must start with https://discord.com/api/webhooks/."),
+    "nt_test": ("Test réussi : les notifications fonctionnent.", "Test: notifications are working."),
+    "nt_sent": ("Notification de test envoyée.", "Test notification sent."),
+    "nt_failed": ("Envoi impossible : {err}", "Could not send: {err}"),
     "ev_sched_err": ("Plage silencieuse : action impossible ({err}). Nouvel essai dans 5 min.",
                      "Quiet hours: action failed ({err}). Retrying in 5 min."),
     "ev_recovered": ("Vidage interrompu par un arrêt du conteneur : writeback_percent remis à {wp} %.",
@@ -481,7 +528,9 @@ LOCK = threading.Lock()
 JOBS = {}
 HISTORY = {}
 PAUSE_RESTORE = {}  # device paused by quiet hours -> writeback_percent to restore at the end
-EVENTS = collections.deque(maxlen=40)
+EVENTS = collections.deque(maxlen=100)
+EVENTS_LOCK = threading.Lock()
+LONG_FLUSH = 2 * 3600  # a flush takes minutes: beyond that, something keeps it from ending
 SCHED_RETRY = {}  # device -> time of the last failure (wait 5 min before retrying)
 LAST_FLUSH = {}   # device -> end of the last flush (daytime "interval" mode counts from there)
 PREV_IN = {}      # device -> were we in the quiet hours window at the previous tick
@@ -499,6 +548,8 @@ def load_state():
         for name, v in raw.items():
             wp, last = to_int(v.get("restore")), v.get("last_flush")
             if DEV_RE.match(name):
+                if v.get("raid") in ("ok", "degraded", "none"):  # do not announce the same failure at every start
+                    RAID_LAST[name] = v["raid"]
                 SAVED[name] = {"restore": wp if wp and 1 <= wp <= MAX_WP else None,
                                "last_flush": float(last) if last else None,
                                "stopped": float(v.get("stopped") or 0), "in_window": v.get("in_window") is True}
@@ -513,6 +564,8 @@ def save_state(extra=None):
     state = {k: dict(v) for k, v in SAVED.items()}  # not recovered yet: keep
     for name, t in LAST_FLUSH.items():
         state.setdefault(name, {})["last_flush"] = t
+    for name, raid in RAID_LAST.items():
+        state.setdefault(name, {})["raid"] = raid
     for name, job in JOBS.items():
         if job["status"] in ("running", "error"):
             state.setdefault(name, {})["restore"] = job["restore"]
@@ -530,8 +583,30 @@ def save_state(extra=None):
 
 
 def log_event(name, key, **kw):
-    EVENTS.append([time.time(), name, key, kw])
+    """Add an event to the log (kept in /data) and send the notification it may deserve. Does not wait."""
+    with EVENTS_LOCK:
+        EVENTS.append([time.time(), name, key, kw])
+        try:
+            write_json(EVENTS_FILE, list(EVENTS))
+        except OSError:
+            pass  # without /data, the log only lives in memory
+    NOTIFY.event(name, key, kw)
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {name}: {tr('en', key, kw)}", flush=True)
+
+
+def load_events():
+    """Log of the previous runs. Each entry must be displayable: a wrong one would break every page."""
+    try:
+        raw = json.loads(EVENTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for e in raw if isinstance(raw, list) else []:
+        try:
+            t, name, key, kw = e
+            tr("fr", key, kw), tr("en", key, kw)
+            EVENTS.append([float(t), str(name), key, kw])
+        except Exception:  # noqa: BLE001 - damaged, or written by another version
+            continue
 
 
 def degraded(name, d=None):
@@ -747,10 +822,24 @@ def schedule_tick(name, d, now):
         log_event(name, "ev_sched_err", err=e.ref())
 
 
+LAST_TURN = time.monotonic()  # end of the last turn of monitor_loop
+
+
+def monitor_ok():
+    """Is the monitoring alive? Without it, nothing watches the safety threshold."""
+    return time.monotonic() - LAST_TURN < 60
+
+
 def monitor_loop():
+    global LAST_TURN
     while True:
         now = time.time()
-        for name in list_devices():
+        try:
+            names = list_devices()
+        except OSError as e:
+            print(f"cannot list the devices: {e!r}", flush=True)
+            names = []
+        for name in names:
             try:
                 d = read_device(name)
             except Exception:  # noqa: BLE001 - keep monitoring whatever happens
@@ -792,13 +881,18 @@ def monitor_loop():
                         except AppError as e:
                             job.update(status="error", ended=now, error=e.ref())
                             SCHED_RETRY[name] = now
+                            log_event(name, "ev_flush_error", err=e.ref())
                         save_state()
+                    elif now - job["started"] > LONG_FLUSH and not job.get("long"):
+                        job["long"] = True
+                        log_event(name, "ev_flush_long", h=LONG_FLUSH // 3600, size=hprint(d["dirty_bytes"] or 0))
                     continue
                 try:
                     schedule_tick(name, recover(name, d, now), now)
                     save_state()
                 except Exception as e:  # noqa: BLE001 - this thread watches the safety threshold: it must survive
                     print(f"{name}: unexpected error in quiet hours: {e!r}", flush=True)
+        LAST_TURN = time.monotonic()
         time.sleep(SAMPLE_SECONDS)
 
 
@@ -905,6 +999,8 @@ DATA = Path(os.environ.get("BCM_DATA", str(SIM.root / "data") if DEMO else "/dat
 CRED_FILE = DATA / "credentials.json"
 SESSIONS_FILE = DATA / "sessions.json"
 STATE_FILE = DATA / "state.json"
+EVENTS_FILE = DATA / "events.json"
+NOTIFY_FILE = DATA / "notify.json"
 PBKDF2_ITER = 240_000
 MIN_PW_LEN = 10
 MAX_FAILS, FAIL_WINDOW = 5, 300  # 5 failures within 5 min -> blocked for 5 min
@@ -1272,6 +1368,8 @@ class Schedule:
         with LOCK:
             paused = {k: v for k, v in PAUSE_RESTORE.items() if k not in PROTECTED}
             protected = {k: v for k, v in PAUSE_RESTORE.items() if k in PROTECTED}
+        with EVENTS_LOCK:
+            events = list(EVENTS)
         n = self.now()
         on, st, en = self.day(n.weekday())
         return {**self.cfg, "now": n.strftime("%H:%M"), "weekday": n.weekday(), "tz": self.tz_name,
@@ -1280,10 +1378,232 @@ class Schedule:
                 "thresholds": self.thresholds(), "safety_ratio": SAFETY_RATIO,
                 "next_flush": {k: LAST_FLUSH[k] + self.cfg["interval_h"] * 3600 for k in paused
                                if k in LAST_FLUSH and self.cfg["day_mode"] == "interval"},
-                "events": [[t, n_, tr(lang, k, kw)] for t, n_, k, kw in reversed(EVENTS)]}
+                "events": [[t, n_, tr(lang, k, kw)] for t, n_, k, kw in reversed(events)]}
 
 
 SCHED = Schedule()
+
+
+# ---------------------------------------------------------------- notifications
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The address holds a secret and is used as given: never follow it somewhere else."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+class Notify:
+    """Sends the events that need attention by email, to Discord or to a JSON webhook, from its own thread: a slow or
+    dead server must never delay the monitoring."""
+    DEFAULT = {"type": "off", "url": "", "lang": "en", "host": "", "port": "", "security": "", "user": "",
+               "password": "", "from": "", "to": ""}
+    SMTP = ("host", "port", "security", "user", "password", "from", "to")
+    TYPES = ("off", "email", "discord", "webhook")
+    ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9.-]{1,253}")
+    LEVELS = {"ev_raid_bad": "critical", "ev_flush_error": "critical", "ev_flush_long": "warning",
+              "ev_sched_err": "warning", "ev_safety": "warning", "ev_raid_ok": "info"}
+    COOLDOWN = {"ev_sched_err": 6 * 3600, "ev_safety": 3600}  # may repeat: at most one message per period
+    RETRIES = (0, 30, 300)  # seconds to wait before each attempt
+
+    def __init__(self):
+        self.cfg = dict(self.DEFAULT)
+        self.queue = queue.Queue(maxsize=50)
+        self.sent = {}    # (device, event) -> time of the last message
+        self.last = None  # result of the last message: {"time", "ok", "error"}
+        self.opener = urllib.request.build_opener(NoRedirect)
+        try:
+            saved = json.loads(NOTIFY_FILE.read_text(encoding="utf-8"))
+            cfg = {k: saved.get(k, v) for k, v in self.DEFAULT.items()}
+            if cfg["type"] != "off":
+                self.check(cfg)
+            self.cfg = cfg
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError, AppError):
+            print(f"WARNING: {NOTIFY_FILE} is damaged: notifications are disabled.", flush=True)
+
+    @classmethod
+    def check(cls, cfg):
+        if cfg["type"] not in cls.TYPES or not all(isinstance(v, str) for v in cfg.values()):
+            raise AppError("bad_request", 400)
+        if cfg["type"] == "email":
+            return cls.check_smtp(cfg)
+        url = cfg["url"]
+        try:
+            u = urllib.parse.urlsplit(url)
+            ok = u.scheme in ("http", "https") and u.hostname and (u.port is None or u.port > 0) and not u.username
+        except ValueError:
+            ok = False
+        if not ok or len(url) > 1000 or not re.fullmatch(r"[!-~]+", url):
+            raise AppError("nt_bad_url")
+        if cfg["type"] == "discord" and not re.match(
+                r"https://(?:[a-z]+\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+", url):
+            raise AppError("nt_bad_discord")
+
+    @classmethod
+    def check_smtp(cls, cfg):
+        if cfg["security"] not in ("ssl", "starttls", "none"):
+            raise AppError("bad_request", 400)
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", cfg["host"]):
+            raise AppError("nt_bad_host")
+        if not re.fullmatch(r"[0-9]{1,5}", cfg["port"]) or not 0 < int(cfg["port"]) < 65536:
+            raise AppError("nt_bad_port")
+        if not re.fullmatch(r"[ -~]{0,300}", cfg["user"]) or not re.fullmatch(r"[ -~]{0,300}", cfg["password"]):
+            raise AppError("nt_bad_login")
+        if cfg["user"] and not cfg["password"]:
+            raise AppError("nt_need_password")
+        if not cls.ADDRESS.fullmatch(cfg["from"]):
+            raise AppError("nt_bad_from")
+        to = cfg["to"].split(", ")
+        if len(to) > 10 or not all(cls.ADDRESS.fullmatch(a) for a in to):
+            raise AppError("nt_bad_to")
+
+    def update(self, body, lang):
+        kind, old = body.get("type"), self.cfg
+        new = {k: body.get(k, "") for k in ("url", *self.SMTP)}
+        if kind not in self.TYPES or not all(isinstance(v, str) for v in new.values()):
+            raise AppError("bad_request", 400)
+        new = {k: v if k == "password" else v.strip() for k, v in new.items()}
+        cfg = {**self.DEFAULT, "type": kind, "lang": lang}
+        if kind == "email":
+            cfg.update({k: new[k] for k in self.SMTP})
+            cfg["to"] = ", ".join(a for a in re.split(r"[\s,;]+", cfg["to"]) if a)
+            if not cfg["from"]:
+                cfg["from"] = cfg["user"]
+            if not cfg["user"]:
+                cfg["password"] = ""
+            elif not cfg["password"] and (cfg["host"], cfg["user"]) == (old["host"], old["user"]) and (
+                    cfg["security"] in (old["security"], "ssl", "starttls")):
+                # left empty: keep the saved one, but never send it to another server or stop encrypting it
+                cfg["password"] = old["password"]
+        elif kind != "off":
+            cfg["url"] = new["url"] or (old["url"] if kind == old["type"] else "")
+        if kind != "off":
+            self.check(cfg)
+        try:
+            write_json(NOTIFY_FILE, cfg)
+        except OSError as e:
+            raise AppError("data_not_writable") from e
+        if cfg != old:
+            self.last = None
+        self.cfg = cfg
+
+    def event(self, name, key, kw):
+        """Called for every event of the log, possibly with LOCK: only puts the message in the queue."""
+        if key == "ev_flush_start" and (kw.get("origin") or {}).get("$k") == "orig_safety":
+            kind = "ev_safety"
+        else:
+            kind = key
+        if self.cfg["type"] == "off" or kind not in self.LEVELS:
+            return
+        now = time.time()
+        if 0 <= now - self.sent.get((name, kind), 0) < self.COOLDOWN.get(kind, 0):
+            return
+        self.sent[name, kind] = now
+        try:
+            self.queue.put_nowait((name, kind, key, kw, now))
+        except queue.Full:
+            print("notifications: queue full, message dropped", flush=True)
+
+    def request(self, cfg, name, kind, text, when):
+        level, title = self.LEVELS.get(kind, "info"), f"bcache monitor - {name}"
+        headers = {"User-Agent": f"bcache-monitor/{VERSION}"}
+        headers["Content-Type"] = "application/json"
+        if cfg["type"] == "discord":
+            icon = {"critical": "\N{POLICE CARS REVOLVING LIGHT}", "warning": "\N{WARNING SIGN}"}.get(level, "\N{WHITE HEAVY CHECK MARK}")
+            obj = {"content": f"{icon} **{title}**\n{text}", "allowed_mentions": {"parse": []}}
+        else:
+            obj = {"title": title, "message": text, "device": name, "event": kind.removeprefix("ev_"),
+                   "level": level, "time": int(when)}
+        return urllib.request.Request(cfg["url"], data=json.dumps(obj).encode(), headers=headers, method="POST")
+
+    @staticmethod
+    def send_mail(cfg, name, text, when):
+        msg = EmailMessage()
+        msg["Subject"] = f"bcache monitor - {name} - {text}"[:150]
+        msg["From"], msg["To"] = cfg["from"], cfg["to"]
+        msg["Date"] = formatdate(when, localtime=True)
+        msg["Message-ID"] = make_msgid(domain=cfg["from"].rpartition("@")[2])
+        msg["Auto-Submitted"] = "auto-generated"
+        msg.set_content(f"{text}\n\n-- \nbcache monitor {VERSION} - {name}\n")
+        where = {"host": cfg["host"], "port": int(cfg["port"]), "timeout": 15}
+        if cfg["security"] == "ssl":
+            smtp = smtplib.SMTP_SSL(**where, context=ssl.create_default_context())
+        else:
+            smtp = smtplib.SMTP(**where)
+        with smtp:
+            if cfg["security"] == "starttls":  # raises if the server does not offer it: never falls back to clear text
+                smtp.starttls(context=ssl.create_default_context())
+            if cfg["user"]:
+                smtp.login(cfg["user"], cfg["password"])
+            refused = smtp.send_message(msg)
+        if refused:
+            raise smtplib.SMTPRecipientsRefused(refused)
+
+    @staticmethod
+    def explain(e):
+        """Error of send_mail -> (message key, arguments), or None. From the most precise class to the widest."""
+        for cls, key in ((smtplib.SMTPAuthenticationError, "auth"), (smtplib.SMTPRecipientsRefused, "to"),
+                         (smtplib.SMTPSenderRefused, "from"), (smtplib.SMTPNotSupportedError, "support"),
+                         (ssl.SSLCertVerificationError, "cert"), (ssl.SSLError, "tls"),
+                         (smtplib.SMTPServerDisconnected, "closed"), (ConnectionResetError, "closed"),
+                         (TimeoutError, "timeout"), (socket.gaierror, "dns"), (ConnectionRefusedError, "refused")):
+            if isinstance(e, cls):
+                return "nt_err_" + key, {"why": e.verify_message} if key == "cert" else {}
+        return None
+
+    def send(self, name, kind, key, kw, when):
+        """One attempt. Returns None, or a short error that never contains the address (it holds a secret)."""
+        cfg, err = self.cfg, None
+        try:
+            text = tr(cfg["lang"], key, kw)
+            if cfg["type"] == "email":
+                self.send_mail(cfg, name, text, when)
+            else:
+                with self.opener.open(self.request(cfg, name, kind, text, when), timeout=10):
+                    pass
+        except urllib.error.HTTPError as e:
+            err = f"HTTP {e.code}"
+            e.close()
+        except urllib.error.URLError as e:
+            err = getattr(e.reason, "strerror", None) or type(e.reason).__name__
+        except Exception as e:  # noqa: BLE001 - whatever the server answers, the thread goes on
+            known = self.explain(e)
+            if known:
+                err = tr(cfg["lang"], *known)
+            else:
+                err = f"SMTP {e.smtp_code}" if isinstance(e, smtplib.SMTPResponseException) else type(e).__name__
+        self.last = {"time": time.time(), "ok": err is None, "error": err}
+        if err:
+            print(f"notifications: could not send ({err})", flush=True)
+        return err
+
+    def loop(self):
+        while True:
+            item = self.queue.get()
+            for wait in self.RETRIES:
+                time.sleep(wait)
+                if self.cfg["type"] == "off" or not self.send(*item):
+                    break
+
+    def test(self):
+        if self.cfg["type"] == "off":
+            raise AppError("nt_not_set")
+        err = self.send("test", "test", "nt_test", {}, time.time())
+        if err:
+            raise AppError("nt_failed", 502, err=err)
+
+    def status(self):
+        """For the page: never the password or a webhook address, only the server it points to."""
+        c = self.cfg
+        out = {"type": c["type"], "host": c["host"] or urllib.parse.urlsplit(c["url"]).hostname, "last": self.last}
+        if c["type"] == "email":
+            out["smtp"] = {k: c[k] for k in self.SMTP if k != "password"}
+            out["smtp"]["has_password"] = bool(c["password"])
+        return out
+
+
+NOTIFY = Notify()
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1379,7 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/api/health":  # no authentication, for the Docker HEALTHCHECK
-            return self.send(200, {"ok": True})
+            return self.send(200 if monitor_ok() else 503, {"ok": monitor_ok()})
         if path in STATIC_FILES:
             return self.send(200, (STATIC / path[1:]).read_bytes(), STATIC_FILES[path])
         if path == "/login":
@@ -1407,6 +1727,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "default_writeback_percent": DEFAULT_WP, "max_writeback_percent": MAX_WP,
                                    "devices": devices, "jobs": jobs, "history": HISTORY,
                                    "system": host_system(), "schedule": SCHED.status(self.lang),
+                                   "notify": NOTIFY.status(), "monitor_ok": monitor_ok(),
                                    "flush_done_bytes": DONE_BYTES,
                                    "auth": {"enabled": AUTH.enabled, "user": AUTH.user, "source": AUTH.source,
                                             "min_length": MIN_PW_LEN}})
@@ -1458,6 +1779,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.msg(200, "sched_off")
                 key, kw = SCHED.describe("sched_on")
                 return self.msg(200, key, **kw)
+            if self.path == "/api/notify":
+                NOTIFY.update(body, self.lang)
+                return self.msg(200, "nt_off" if NOTIFY.cfg["type"] == "off" else "nt_saved")
+            if self.path == "/api/notify/test":
+                NOTIFY.test()
+                return self.msg(200, "nt_sent")
             name = body.get("device", "")
             if not isinstance(name, str) or not DEV_RE.match(name) or name not in list_devices():
                 return self.msg(400, "unknown_device")
@@ -1487,6 +1814,7 @@ def on_stop(signum, frame):
 
 def main():
     load_state()
+    load_events()
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)
     try:
@@ -1496,6 +1824,9 @@ def main():
 
 
 def run():
+    global LAST_TURN
+    LAST_TURN = time.monotonic()
+    threading.Thread(target=NOTIFY.loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     mode = "DEMO" if DEMO else ("read-only" if READ_ONLY else "read/write")
     print(f"bcache monitor {VERSION} on port {PORT} ({mode}), sysfs={SYS_ROOT}, devices={list_devices()}", flush=True)

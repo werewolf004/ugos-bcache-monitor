@@ -43,7 +43,7 @@ en: {
   q_ro: "Unavailable in read-only mode.", q_state: "Status", live: "live",
   q_now: "NAS time", q_window: "Window", q_in: "Active", q_out: "Outside window",
   q_flushing: "Flushing", q_paused: "Writeback paused", q_stopped: "Writeback stopped (not by the schedule)", q_normal: "Normal operation",
-  q_dirty: "Dirty data on the SSD", q_limit: " / threshold {gb} GB", q_log: "Log", q_nolog: "No events since the container started.",
+  q_dirty: "Dirty data on the SSD", q_limit: " / threshold {gb} GB", q_log: "Log", q_nolog: "No events yet.",
   q_how: "How it works", q_invalid: "Invalid threshold",
   q_same: "Same window every day", q_day: "Day", q_bad_time: "Invalid time",
   q_week_hint: "A window that ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs until Saturday morning. Untick a day to keep normal operation that night.",
@@ -70,6 +70,29 @@ en: {
         <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state (after a short stop, under 15 minutes, the pause resumes without a flush). The “Flush cache” button still works during the window.</li>
       </ul>
       <p>While paused, dirty data only exists on the SSD cache (as usual, but for longer): use a mirrored (RAID 1) cache. Settings are stored in <code>/data/schedule.json</code>.</p>`,
+  // notifications
+  nav_notify: "Notifications", sub_n_fail: "Sending failed", sub_n_off: "Disabled",
+  n_title: "Notifications", n_sub: "Be warned when the cache needs attention, without opening this page", n_state: "Current state",
+  n_service: "Service", n_server: "Server", n_last: "Last message", n_ok: "Sent",
+  n_t_off: "None", n_t_email: "Email (SMTP)", n_t_discord: "Discord", n_t_webhook: "Webhook (Home Assistant…)",
+  n_url: "Address", n_keep: "Leave empty to keep the saved one", n_need_url: "Enter an address", n_test: "Send a test",
+  n_host: "SMTP server", n_security: "Encryption", n_sec_ssl: "SSL/TLS (port 465)", n_sec_starttls: "STARTTLS (port 587)", n_sec_none: "None (port 25)",
+  n_port: "Port", n_user: "User name", n_pass: "Password", n_from: "Sender", n_from_ph: "Empty: the user name", n_to: "Recipient",
+  n_help_email: "Several recipients: separate them with commas. Gmail, Outlook or iCloud often require an “app password”, created in the settings of your account, instead of the usual one. Leave the user name empty if your server does not ask for a sign-in.",
+  n_clear: "Without encryption, the password and the messages can be read on the network. Keep this for a server on your own network.",
+  n_help_discord: "In Discord: channel settings → Integrations → Webhooks → New webhook → Copy webhook URL.",
+  n_help_webhook: "The message is sent as JSON (POST) with these fields: title, message, device, event, level (info, warning, critical) and time.",
+  n_ha: "Example of a Home Assistant automation. The address is then http://HOME-ASSISTANT-IP:8123/api/webhook/ followed by your webhook_id.",
+  n_when: "When a message is sent",
+  n_when_html: `<ul>
+        <li><b>A cache SSD is missing</b>, then when the RAID is repaired.</li>
+        <li><b>The safety threshold is reached</b> (at most one message per hour).</li>
+        <li><b>A flush fails</b>, or is still running after 2 hours.</li>
+        <li><b>Quiet hours cannot be applied</b> (at most one message every 6 hours).</li>
+      </ul>
+      <p>Normal flushes send nothing. If the server does not answer, two more attempts follow, after 30 seconds and then 5 minutes.</p>
+      <p>The settings are stored in <code>/data/notify.json</code>. The password has to be readable by the application, so it is not hashed: protect this folder and prefer an app password. It is never shown again here, nor is the address of a webhook. If the container itself is stopped, no message can be sent.</p>`,
+  monitor_alert: "<b>The monitoring is stuck</b>: nothing watches the safety threshold any more. Restart the container.",
   // cache RAID and hard drive activity
   t_raid: "Cache SSDs", raid_ok: "Healthy", raid_degraded: "Degraded", raid_none: "No copy", raid_count: "{ok} of {n}", sub_raid: "Cache SSD failure",
   raid_alert: "<b>A cache SSD of {dev} is missing</b> (RAID {md}: {ok} of {n}): data waiting to be written to the drives has no second copy any more. Check the SSDs in the UGOS Storage Manager.",
@@ -170,7 +193,7 @@ fr: {
   q_ro: "Indisponible en mode lecture seule.", q_state: "État", live: "mis à jour en direct",
   q_now: "Heure du NAS", q_window: "Plage", q_in: "En cours", q_out: "Hors plage",
   q_flushing: "Vidage en cours", q_paused: "Recopie en pause", q_stopped: "Recopie arrêtée (hors planning)", q_normal: "Fonctionnement normal",
-  q_dirty: "En attente sur le SSD", q_limit: " / seuil {gb} Go", q_log: "Journal", q_nolog: "Aucun évènement depuis le démarrage du conteneur.",
+  q_dirty: "En attente sur le SSD", q_limit: " / seuil {gb} Go", q_log: "Journal", q_nolog: "Aucun évènement pour l'instant.",
   q_how: "Comment ça marche", q_invalid: "Seuil invalide",
   q_same: "Même plage tous les jours", q_day: "Jour", q_bad_time: "Heure invalide",
   q_week_hint: "Une plage qui finit après minuit appartient au jour où elle commence : vendredi 21:00 → 06:00 dure jusqu'au samedi matin. Décochez un jour pour garder le fonctionnement normal cette nuit-là.",
@@ -197,6 +220,29 @@ fr: {
         <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état (après un arrêt court, moins de 15 minutes, la pause reprend sans vidage). Le bouton « Vider le cache » reste utilisable pendant la plage.</li>
       </ul>
       <p>Pendant la pause, les données en attente n'existent que sur le cache SSD (comme en temps normal, mais plus longtemps) : utilisez un cache en miroir (RAID 1). Le réglage est enregistré dans <code>/data/schedule.json</code>.</p>`,
+  // notifications
+  nav_notify: "Notifications", sub_n_fail: "Échec d'envoi", sub_n_off: "Désactivées",
+  n_title: "Notifications", n_sub: "Être prévenu quand le cache demande votre attention, sans ouvrir cette page", n_state: "État actuel",
+  n_service: "Service", n_server: "Serveur", n_last: "Dernier message", n_ok: "Envoyé",
+  n_t_off: "Aucun", n_t_email: "Email (SMTP)", n_t_discord: "Discord", n_t_webhook: "Webhook (Home Assistant…)",
+  n_url: "Adresse", n_keep: "Laisser vide pour garder l'actuel", n_need_url: "Saisissez une adresse", n_test: "Envoyer un test",
+  n_host: "Serveur SMTP", n_security: "Chiffrement", n_sec_ssl: "SSL/TLS (port 465)", n_sec_starttls: "STARTTLS (port 587)", n_sec_none: "Aucun (port 25)",
+  n_port: "Port", n_user: "Utilisateur", n_pass: "Mot de passe", n_from: "Expéditeur", n_from_ph: "Vide : l'utilisateur", n_to: "Destinataire",
+  n_help_email: "Plusieurs destinataires : séparez-les par des virgules. Gmail, Outlook ou iCloud demandent souvent un « mot de passe d'application », créé dans les réglages de votre compte, à la place du mot de passe habituel. Laissez l'utilisateur vide si votre serveur ne demande pas de connexion.",
+  n_clear: "Sans chiffrement, le mot de passe et les messages peuvent être lus sur le réseau. À réserver à un serveur de votre propre réseau.",
+  n_help_discord: "Dans Discord : paramètres du salon → Intégrations → Webhooks → Nouveau webhook → Copier l'URL du webhook.",
+  n_help_webhook: "Le message est envoyé en JSON (POST) avec ces champs : title, message, device, event, level (info, warning, critical) et time.",
+  n_ha: "Exemple d'automatisation Home Assistant. L'adresse est alors http://IP-DE-HOME-ASSISTANT:8123/api/webhook/ suivie de votre webhook_id.",
+  n_when: "Quand un message est envoyé",
+  n_when_html: `<ul>
+        <li><b>Un SSD du cache manque</b>, puis quand le RAID est réparé.</li>
+        <li><b>Le seuil de sécurité est atteint</b> (un message par heure au plus).</li>
+        <li><b>Un vidage échoue</b>, ou dure encore après 2 heures.</li>
+        <li><b>La plage silencieuse ne peut pas être appliquée</b> (un message toutes les 6 heures au plus).</li>
+      </ul>
+      <p>Les vidages normaux n'envoient rien. Si le serveur ne répond pas, deux autres essais suivent, après 30 secondes puis 5 minutes.</p>
+      <p>Les réglages sont enregistrés dans <code>/data/notify.json</code>. L'application doit pouvoir relire le mot de passe, il n'est donc pas haché : protégez ce dossier et préférez un mot de passe d'application. Il n'est plus jamais affiché ici, pas plus que l'adresse d'un webhook. Si le conteneur lui-même est arrêté, aucun message ne peut partir.</p>`,
+  monitor_alert: "<b>La surveillance est bloquée</b> : plus rien ne contrôle le seuil de sécurité. Redémarrez le conteneur.",
   // RAID du cache et activité des disques durs
   t_raid: "SSD du cache", raid_ok: "Sain", raid_degraded: "Dégradé", raid_none: "Sans copie", raid_count: "{ok} sur {n}", sub_raid: "SSD du cache en panne",
   raid_alert: "<b>Un SSD du cache de {dev} manque</b> (RAID {md} : {ok} sur {n}) : les données en attente d'écriture sur les disques n'ont plus de copie. Vérifiez les SSD dans le Gestionnaire de stockage d'UGOS.",
@@ -337,7 +383,7 @@ en: h => `
     <ul>
       <li><b>Privileges:</b> <code>privileged: true</code> to write to <code>/sys</code> (flush, writeback_percent, quiet hours) and <code>pid: host</code> to read the host's mounts, services and time zone (this page). Read-only version: remove <code>privileged</code> and set <code>BCM_READ_ONLY: "1"</code>.</li>
       <li><b>It changes nothing persistent</b> on the NAS: only temporary values in <code>/sys</code> (sections 2 and 3).</li>
-      <li><b>Its data</b> lives in the <code>data</code> folder next to the stack: hashed password, sessions, quiet hours settings, and the values to put back after a restart.</li>
+      <li><b>Its data</b> lives in the <code>data</code> folder next to the stack: hashed password, sessions, quiet hours and notification settings, event log, and the values to put back after a restart.</li>
       <li><b>Keep it on your local network</b>: never expose it to the Internet (use a VPN for remote access).</li>
     </ul>
     <h4>Lost password</h4>
@@ -386,7 +432,7 @@ fr: h => `
     <ul>
       <li><b>Droits :</b> <code>privileged: true</code> pour écrire dans <code>/sys</code> (vidage, writeback_percent, plage silencieuse) et <code>pid: host</code> pour lire les montages, services et fuseau horaire de l'hôte (cette page). Version lecture seule : retirer <code>privileged</code> et mettre <code>BCM_READ_ONLY: "1"</code>.</li>
       <li><b>Il ne modifie rien de façon permanente</b> sur le NAS : seulement des valeurs temporaires dans <code>/sys</code> (sections 2 et 3).</li>
-      <li><b>Ses données</b> sont dans le dossier <code>data</code> à côté du stack : mot de passe haché, sessions, réglages de la plage silencieuse, et valeurs à remettre après un redémarrage.</li>
+      <li><b>Ses données</b> sont dans le dossier <code>data</code> à côté du stack : mot de passe haché, sessions, réglages de la plage silencieuse et des notifications, journal, et valeurs à remettre après un redémarrage.</li>
       <li><b>Gardez-le sur votre réseau local</b> : ne l'exposez jamais sur Internet (passez par un VPN pour un accès à distance).</li>
     </ul>
     <h4>Mot de passe perdu</h4>

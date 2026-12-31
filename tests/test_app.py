@@ -1,4 +1,8 @@
 """Tests on a fake /sys (no NAS, no root needed): python -m unittest discover tests"""
+import base64
+import email
+import email.policy
+import json
 import os
 import shutil
 import socket
@@ -7,9 +11,12 @@ import sys
 import tempfile
 import threading
 import time
+import socketserver
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -60,7 +67,9 @@ def restart():
     for d in (app.JOBS, app.PAUSE_RESTORE, app.LAST_FLUSH, app.PREV_IN, app.SCHED_RETRY, app.SAVED, app.EVENTS):
         d.clear()
     app._state_written, app.STOPPING = None, False
+    app.NOTIFY = app.Notify()
     app.load_state()
+    app.load_events()
 
 
 def step(now=None):
@@ -362,6 +371,249 @@ class CacheRaid(Base):
         self.assertEqual(sysfs(), (25, 1))
 
 
+class Log(Base):
+    def test_survives_a_restart(self):
+        self.cfg(enabled=True, day_mode="interval")
+        self.pause()
+        before = app.SCHED.status("fr")["events"]
+        self.assertTrue(before)
+        restart()
+        self.assertEqual(app.SCHED.status("fr")["events"], before)
+
+    def test_damaged_entries_are_dropped(self):
+        good = [1.0, DEV, "ev_resumed", {}]
+        app.write_json(app.EVENTS_FILE, [good, 3, [1], [1, DEV, "ev_unknown", {}], [1, DEV, "ev_stop", {}],
+                                         ["x", DEV, "ev_resumed", {}], [1, DEV, "ev_stop", {"wp": {"$k": "nope"}}]])
+        restart()
+        self.assertEqual(list(app.EVENTS), [good])
+        for bad in ("{broken", "{}", "3"):
+            app.EVENTS_FILE.write_text(bad)
+            restart()
+            self.assertEqual(list(app.EVENTS), [])
+
+
+class Notifications(Base):
+    @classmethod
+    def setUpClass(cls):
+        cls.got, cls.code = [], 200
+
+        class Receiver(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                cls.got.append((self.path, dict(self.headers), body.decode()))
+                self.send_response(cls.code)
+                if cls.code == 302:
+                    self.send_header("Location", "/elsewhere")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+        cls.url = f"http://127.0.0.1:{cls.srv.server_port}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        super().setUp()
+        type(self).code = 200
+        self.got.clear()
+
+    def flush_queue(self):
+        while not app.NOTIFY.queue.empty():
+            app.NOTIFY.send(*app.NOTIFY.queue.get())
+
+    MAIL = {"type": "email", "host": "127.0.0.1", "port": "25", "security": "none", "user": "me@example.com",
+            "password": "pass word", "from": "", "to": "a@example.com; b@example.com"}
+
+    def smtp(self, **kw):
+        """Small SMTP server for one test. Returns what it receives and its port."""
+        got = {"auth": [], "rcpt": [], "data": ""}
+
+        class Smtp(socketserver.StreamRequestHandler):
+            def handle(self):
+                say = lambda s: self.wfile.write(s.encode() + b"\r\n")
+                say("220 test")
+                for raw in self.rfile:
+                    line = raw.decode(errors="replace").strip()
+                    cmd = line[:4].upper()
+                    if cmd == "EHLO":
+                        say("250-test\r\n250 AUTH PLAIN")
+                    elif cmd == "AUTH":
+                        got["auth"].append(base64.b64decode(line.split()[2]).decode().split("\0")[1:])
+                        say(kw.get("auth", "235 ok"))
+                    elif cmd == "RCPT":
+                        got["rcpt"].append(line)
+                        say(kw.get("rcpt", "250 ok"))
+                    elif cmd == "DATA":
+                        say("354 go")
+                        for part in self.rfile:
+                            if part == b".\r\n":
+                                break
+                            got["data"] += part.decode()
+                        say("250 ok")
+                    elif cmd == "QUIT":
+                        return say("221 bye")
+                    else:
+                        say("250 ok")
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Smtp)
+        srv.handle_error = lambda *_: None  # the client hangs up on purpose in some tests
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return got, str(srv.server_address[1])
+
+    def test_email(self):
+        got, port = self.smtp()
+        app.NOTIFY.update({**self.MAIL, "port": port}, "fr")
+        app.log_event(DEV, "ev_raid_bad", md="md2", n=2, ok=1)
+        self.flush_queue()
+        self.assertIsNone(app.NOTIFY.last["error"])
+        self.assertEqual(got["auth"], [["me@example.com", "pass word"]])
+        self.assertEqual(len(got["rcpt"]), 2)
+        msg = email.message_from_string(got["data"], policy=email.policy.default)
+        self.assertEqual((msg["From"], msg["To"]), ("me@example.com", "a@example.com, b@example.com"))
+        self.assertIn("dégradé (md2 : 1 sur 2)", msg.get_content())
+
+    def test_email_without_sign_in(self):
+        got, port = self.smtp()
+        app.NOTIFY.update({**self.MAIL, "port": port, "user": "", "from": "nas@example.com"}, "en")
+        app.NOTIFY.test()
+        self.assertEqual((got["auth"], app.NOTIFY.cfg["password"]), ([], ""))
+
+    def test_email_errors(self):
+        for kw, change, text in (({"auth": "535 no"}, {}, "password refused"), ({"rcpt": "550 no"}, {}, "recipient"),
+                                 ({}, {"security": "starttls"}, "does not offer"), ({}, {"security": "ssl"}, "encryption")):
+            got, port = self.smtp(**kw)
+            app.NOTIFY.update({**self.MAIL, "port": port, **change}, "en")
+            with self.assertRaises(app.AppError):
+                app.NOTIFY.test()
+            self.assertIn(text, app.NOTIFY.last["error"])
+            self.assertNotIn("pass word", json.dumps(app.NOTIFY.status()))
+            self.assertEqual(got["data"], "")
+            if change:
+                self.assertEqual(got["auth"], [])  # the password never leaves without the encryption asked for
+
+    def test_email_settings(self):
+        for change, key in (({"host": "bad host"}, "nt_bad_host"), ({"host": "a\r\nb"}, "nt_bad_host"),
+                            ({"port": "0"}, "nt_bad_port"), ({"port": "70000"}, "nt_bad_port"),
+                            ({"port": "x"}, "nt_bad_port"), ({"security": "x"}, "bad_request"),
+                            ({"port": 25}, "bad_request"), ({"password": ""}, "nt_need_password"),
+                            ({"password": "mot de passé"}, "nt_bad_login"), ({"user": "bob"}, "nt_bad_from"),
+                            ({"to": ""}, "nt_bad_to"), ({"to": "a@x.com\r\nBcc: b"}, "nt_bad_to")):
+            with self.assertRaises(app.AppError) as e:
+                app.NOTIFY.update({**self.MAIL, **change}, "en")
+            self.assertEqual(e.exception.ref()["$k"], key, change)
+
+    def test_the_saved_password_stays_with_its_server(self):
+        save = lambda **kw: app.NOTIFY.update({**self.MAIL, "security": "starttls", "password": "", **kw}, "en")
+        save(password="secret")
+        save(to="c@example.com")
+        restart()
+        self.assertEqual(app.NOTIFY.cfg["password"], "secret")
+        save(security="ssl", port="465")
+        self.assertEqual(app.NOTIFY.cfg["password"], "secret")
+        for change in ({"host": "other.example"}, {"user": "you@example.com"}, {"security": "none"}):
+            with self.assertRaises(app.AppError):
+                save(**change)
+
+    def test_webhook(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url + "/api/webhook/abc"}, "en")
+        app.log_event(DEV, "ev_raid_ok", md="md2")
+        self.flush_queue()
+        msg = json.loads(self.got[0][2])
+        self.assertEqual((msg["device"], msg["event"], msg["level"]), (DEV, "raid_ok", "info"))
+
+    def test_discord_message(self):
+        cfg = {"type": "discord", "url": "https://discord.com/api/webhooks/123/abc-DEF_1", "token": "", "lang": "en"}
+        app.Notify.check(cfg)
+        req = app.NOTIFY.request(cfg, DEV, "ev_raid_bad", "@everyone text", 0)
+        self.assertEqual(json.loads(req.data)["allowed_mentions"], {"parse": []})
+
+    def test_only_what_needs_attention(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url}, "en")
+        self.cfg(enabled=True, day_mode="interval", max_dirty_gb=5)
+        self.pause()
+        self.assertTrue(app.NOTIFY.queue.empty())       # normal flush and pause: nothing
+        for _ in range(3):
+            (B / "dirty_data").write_text("6.0G\n")
+            step()
+            (B / "dirty_data").write_text("1.0M\n")
+            step()
+        self.flush_queue()
+        self.assertEqual([json.loads(g[2])["event"] for g in self.got], ["safety"])  # once an hour at most
+
+    def test_the_same_failure_is_not_announced_at_every_start(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url}, "en")
+        RAID.update(state="degraded", md="md2", level="raid1", disks=2, missing=1)
+        step()
+        self.assertEqual(app.NOTIFY.queue.qsize(), 1)
+        restart()
+        step()
+        self.assertEqual(app.NOTIFY.queue.qsize(), 0)
+        RAID.update(state="ok", missing=0)
+        restart()
+        step()
+        self.assertEqual(app.NOTIFY.queue.get()[1], "ev_raid_ok")
+
+    def test_errors_and_retries(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url + "/secret-id"}, "en")
+        app.NOTIFY.RETRIES = (0, 0, 0)
+        type(self).code = 500
+        threading.Thread(target=app.NOTIFY.loop, daemon=True).start()
+        app.log_event(DEV, "ev_raid_ok", md="md2")
+        end = time.time() + 10
+        while len(self.got) < 3 and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        self.assertEqual(len(self.got), 3)
+        self.assertEqual(app.NOTIFY.last["error"], "HTTP 500")
+        with self.assertRaises(app.AppError):
+            app.NOTIFY.test()
+
+    def test_redirects_are_not_followed(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url + "/a"}, "en")
+        type(self).code = 302
+        self.assertEqual(app.NOTIFY.send(DEV, "test", "nt_test", {}, 0), "HTTP 302")
+        self.assertEqual(len(self.got), 1)
+
+    def test_dead_server_is_reported_without_the_address(self):
+        app.NOTIFY.update({"type": "webhook", "url": "http://127.0.0.1:1/secret-id"}, "en")
+        err = app.NOTIFY.send(DEV, "test", "nt_test", {}, 0)
+        self.assertTrue(err)
+        self.assertNotIn("secret-id", err + json.dumps(app.NOTIFY.status()))
+
+    def test_addresses(self):
+        for kind, url, ok in (("discord", "https://discord.com/api/webhooks/1/a", True), ("discord", "https://x/y", False),
+                              ("webhook", "ftp://x/y", False), ("webhook", "file:///etc/passwd", False),
+                              ("webhook", "http://x/a\r\nb", False), ("webhook", "http://x:99999/", False),
+                              ("discord", "https://example.com/api/webhooks/1/a", False),
+                              ("discord", "https://discord.com.evil.org/api/webhooks/1/a", False),
+                              ("sms", "https://x/", False), ("webhook", 3, False)):
+            try:
+                app.NOTIFY.update({"type": kind, "url": url}, "en")
+                self.assertTrue(ok, url)
+            except app.AppError:
+                self.assertFalse(ok, url)
+
+    def test_empty_fields_keep_the_saved_ones(self):
+        app.NOTIFY.update({"type": "webhook", "url": self.url + "/t"}, "en")
+        app.NOTIFY.update({"type": "webhook", "url": ""}, "en")
+        self.assertEqual(app.NOTIFY.cfg["url"], self.url + "/t")
+        app.NOTIFY.update({"type": "webhook", "url": "https://other.example/t"}, "en")
+        restart()
+        self.assertEqual(app.NOTIFY.cfg["url"], "https://other.example/t")
+
+    def test_damaged_settings(self):
+        for bad in ("{broken", "[]", '{"type": "webhook", "url": 3}', '{"type": "email"}'):
+            app.NOTIFY_FILE.write_text(bad) if app.NOTIFY_FILE.parent.exists() else app.write_json(app.NOTIFY_FILE, [])
+            self.assertEqual(app.Notify().cfg["type"], "off")
+
+
 class Topology(unittest.TestCase):
     """The layout of a UGREEN NAS: partitions -> md -> LVM -> bcache, metadata of the volume on the SSDs."""
 
@@ -467,6 +719,23 @@ class Web(Base):
                 s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nX-BCM: 1\r\nContent-Length: -1\r\n\r\n")
                 self.assertIn(b" 400 ", s.recv(100))
         finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_health_follows_the_monitoring(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_port}/api/health"
+        try:
+            app.LAST_TURN = time.monotonic()
+            self.assertEqual(urllib.request.urlopen(url, timeout=5).status, 200)
+            app.LAST_TURN -= 61
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(url, timeout=5)
+            self.assertEqual(e.exception.code, 503)
+            e.exception.close()
+        finally:
+            app.LAST_TURN = time.monotonic()
             srv.shutdown()
             srv.server_close()
 

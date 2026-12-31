@@ -9,7 +9,7 @@ services:
     volumes:
       - ./app.py:/app/app.py:ro
       - ./static:/app/static:ro
-      - ./data:/data                     # hashed password, sessions, quiet hours settings
+      - ./data:/data                     # hashed password, sessions, settings, log
     ports:
       - "8090:8090"
     # Required to write to /sys (flush, writeback_percent, quiet hours).
@@ -25,3 +25,8 @@ services:
       BCM_FLUSH_DONE: "16M"              # a flush is considered finished below this amount of dirty data
       PYTHONUNBUFFERED: "1"
       TZ: "Europe/Paris"                 # your time zone (used by quiet hours)
+    # "unhealthy" if the page does not answer or if the monitoring is stuck
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 3s
