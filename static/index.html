@@ -61,7 +61,7 @@ button{font:inherit}
 .btn.primary:hover{background:var(--pri-h)}
 .btn.danger{color:var(--crit)}
 .btn:disabled{opacity:.5;cursor:not-allowed}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px}
 .tile{border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
 .tile .k{font-size:12px;color:var(--text2)}
 .tile .v{font-size:22px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}
@@ -101,6 +101,8 @@ tr:last-child td{border-bottom:0}
 .chart .dot{fill:var(--pri);stroke:var(--win);stroke-width:2}
 .tip{position:absolute;pointer-events:none;background:var(--win);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:8px;padding:6px 10px;font-size:12px;white-space:nowrap;transform:translate(-50%,-115%)}
 .tip b{display:block;font-size:13px;color:var(--text)}
+.tile .v.good{color:var(--good)} .tile .v.crit{color:var(--crit)} .tile .v.warn{color:var(--warn)}
+.chart.low{height:150px}
 .empty{padding:60px 20px;text-align:center;color:var(--text2)}
 .modal-bg{position:fixed;inset:0;background:rgba(10,15,25,.45);display:none;align-items:center;justify-content:center;z-index:10}
 .modal-bg.open{display:flex}
@@ -323,6 +325,18 @@ async function copyText(x){
 /* ---- quiet hours */
 const QUIET = "__quiet";
 const isPaused = name => S.schedule && S.schedule.paused && S.schedule.paused[name]!=null;
+const isProtected = name => S.schedule && S.schedule.protected && S.schedule.protected[name]!=null;
+const raidBad = d => d.raid && d.raid.state==="degraded";
+/* a missing SSD in the cache RAID: the only copy of the dirty data is on the other one */
+function raidAlert(d){
+  const r = d.raid; if(!r) return "";
+  if(r.state==="none") return d.cache_mode==="writeback" ? `<div class="alert"><span>${t("raid_none_alert")}</span></div>` : "";
+  if(r.state!=="degraded") return "";
+  const what = t("raid_alert",{dev:esc(d.name),md:esc(r.md),ok:r.disks-r.missing,n:r.disks});
+  const now = r.rebuild ? " "+t("raid_rebuild") : "";
+  const then = S.schedule && S.schedule.enabled ? t("raid_protect") : d.dirty_bytes>S.flush_done_bytes ? t("raid_flush_now") : "";
+  return `<div class="alert crit"><span>${what}${now} ${then}</span></div>`;
+}
 const originLabel = o => t("orig_"+o);
 const thrOf = name => ((S.schedule||{}).thresholds||{})[name] ?? (S.schedule||{}).max_dirty_gb;
 function recoInfo(){ // smallest cache among the volumes: the recommended threshold must fit all of them
@@ -355,6 +369,7 @@ function quietLive(){
     const job = S.jobs[d.name], run = job && job.status==="running";
     let st;
     if(run) st = pill("neutral","…",t("q_flushing"));
+    else if(isProtected(d.name)) st = pill("crit","!",t("q_protected"));
     else if(isPaused(d.name)) st = pill("good","✓",t("q_paused"));
     else if(d.writeback_running==="0") st = pill("warn","!",t("q_stopped"));
     else st = pill("neutral","–",t("q_normal"));
@@ -362,7 +377,7 @@ function quietLive(){
     return `<div><span>${esc(d.name)}</span><span>${st}</span></div><div><span>${t("q_dirty")}</span><span>${fmtBytes(d.dirty_bytes)}${isPaused(d.name)?t("q_limit",{gb:thrOf(d.name)}):""}${nf&&!run?` <span class="small">· ${t("q_next",{at:fmtHM(nf)})}</span>`:""}</span></div>`;
   }).join("");
   const ev = (q.events||[]).slice(0,15);
-  return `<div class="kv two">
+  return `${(S.devices||[]).filter(raidBad).map(raidAlert).join("")}<div class="kv two">
       <div><span>${t("q_now")}</span><span>${esc(q.now||"—")} <span class="small">(${esc(q.tz||"?")})</span></span></div>
       <div><span>${t("q_window")}</span><span>${q.enabled ? (q.in_window ? pill("good","✓",t("q_in")) : (q.day_mode==="interval" ? pill("good","✓",t("q_out_interval",{h:q.interval_h})) : pill("neutral","–",t("q_out")))) : pill("neutral","–",t("sub_disabled"))}</span></div>
       ${rows}
@@ -492,7 +507,7 @@ function render(){
   if(!special && !devs.find(d=>d.name===current)) current = devs.length ? devs[0].name : DOC;
   $("#nav").innerHTML = devs.map(d=>{
     const job = S.jobs[d.name];
-    const sub = job && job.status==="running" ? t("sub_flushing") : isPaused(d.name) ? t("sub_paused_dev") : stLabel(d.state);
+    const sub = job && job.status==="running" ? t("sub_flushing") : raidBad(d) ? t("sub_raid") : isPaused(d.name) ? t("sub_paused_dev") : stLabel(d.state);
     return `<button class="${d.name===current?"active":""}" data-dev="${esc(d.name)}">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
       <span class="dev">${esc(d.name)}${d.backing?` <span class="small">· ${esc(d.backing)}</span>`:""}<small>${esc(sub)}</small></span></button>`;
@@ -517,10 +532,11 @@ function renderDevice(d){
                         : t("paused_alert_interval",{h:q.interval_h,at:nf?fmtHM(nf):"?",gb:thrOf(d.name)});
     alert = `<div class="alert info"><span>${msg}</span>
       <button class="btn" data-dev="${QUIET}">${t("settings_btn")}</button></div>`;
-  }else if(d.writeback_percent===0 && !running){
+  }else if(d.writeback_percent===0 && !running && !isProtected(d.name)){
     alert = `<div class="alert"><span>${t("wp0_alert")}</span>
       ${ro?"":`<button class="btn" data-action="restore">${t("restore_btn",{wp:S.default_writeback_percent})}</button>`}</div>`;
   }
+  alert = raidAlert(d) + alert;
   if(d.cache_mode && d.cache_mode!=="writeback") alert += `<div class="alert"><span>${t("mode_alert",{mode:esc(modeLabel(d.cache_mode))})}</span></div>`;
   if(d.state==="inconsistent") alert += `<div class="alert crit"><span>${t("inconsistent_alert")}</span></div>`;
 
@@ -531,7 +547,7 @@ function renderDevice(d){
     const el = S.time - job.started, done = start - cur;
     const eta = done>0 && el>10 ? cur/(done/el) : null;
     const why = job.origin && job.origin!=="manual" ? ` <span class="badge pri">${esc(originLabel(job.origin))}</span>` : "";
-    const then = q.enabled && q.in_window ? t("then_pause") : t("then_restore",{wp:job.restore});
+    const then = d.after_flush==="pause" ? t("then_pause") : d.after_flush==="protect" ? t("then_protect") : t("then_restore",{wp:job.restore});
     flush = `<div class="flushrow"><div><b>${t("flushing")}</b>${why} <span class="muted">${t("remaining",{cur:fmtBytes(cur),start:fmtBytes(start)})}</span></div>
       ${ro?"":`<button class="btn danger" data-action="cancel">${t("cancel")}</button>`}</div>
       <div class="progress" role="progressbar" aria-valuenow="${pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct.toFixed(1)}%"></i></div>
@@ -541,17 +557,17 @@ function renderDevice(d){
     if(job){
       const lbl = t({done:"last_done",cancelled:"last_cancelled",error:"last_error"}[job.status]);
       const why = job.origin && job.origin!=="manual" ? ` (${esc(originLabel(job.origin)).toLowerCase()})` : "";
-      const after = job.then==="pause" ? t("last_pause") : t("last_restore",{wp:job.restore});
+      const after = job.then==="pause" ? t("last_pause") : job.then==="protect" ? t("last_protect") : t("last_restore",{wp:job.restore});
       last = `<div class="small" style="margin-top:8px">${t("last_line",{lbl,why,t:fmtTime(job.ended),d:fmtDur(job.ended-job.started)})}${job.error?" — "+esc(job.error):after}.</div>`;
     }
     const nothing = !d.dirty_bytes;
     flush = `<div class="flushrow"><div><b>${nothing?t("nothing"):t("dirty_line",{size:fmtBytes(d.dirty_bytes)})}</b>
-      <div class="small">${paused ? t("flush_help_pause") : t("flush_help")}</div></div>
+      <div class="small">${d.after_flush==="pause" ? t("flush_help_pause") : d.after_flush==="protect" ? t("flush_help_protect") : t("flush_help")}</div></div>
       ${ro?`<span class="badge warn">${t("read_only")}</span>`:`<button class="btn primary" data-action="flush" ${nothing?"disabled":""}>${t("flush_btn")}</button>`}</div>${last}`;
   }
 
   const row = (lbl,x) => `<tr><td>${lbl}</td><td>${fmtPct(x.cache_hit_ratio)}</td><td>${fmtN(x.cache_hits)}</td><td>${fmtN(x.cache_misses)}</td><td>${fmtN(x.cache_bypass_hits)}</td><td>${fmtN(x.cache_bypass_misses)}</td><td>${x.bypassed?fmtBytes(parseSize(x.bypassed)):"—"}</td></tr>`;
-  const wpVal = paused ? S.schedule.paused[d.name] : (d.writeback_percent||S.default_writeback_percent);
+  const wpVal = paused ? q.paused[d.name] : isProtected(d.name) ? q.protected[d.name] : (d.writeback_percent||S.default_writeback_percent);
 
   $("#content").innerHTML = `
     <div class="head"><div><h2>${esc(d.name)}${d.label?` · ${esc(d.label)}`:""}</h2>
@@ -565,10 +581,13 @@ function renderDevice(d){
       <div class="tile"><div class="k">${t("t_rate")}</div><div class="v">${fmtRate(d.writeback_rate)}</div><div class="s">writeback_rate</div></div>
       <div class="tile"><div class="k">writeback_percent</div><div class="v">${fmtPct(d.writeback_percent)}</div><div class="s">${t("t_wp_sub")}</div></div>
       <div class="tile"><div class="k">${t("t_avail")}</div><div class="v">${fmtPct(d.cache_available_percent)}</div><div class="s">cache_available_percent</div></div>
+      <div class="tile"><div class="k">${t("t_hdd")}</div><div class="v">${d.hdd?fmtReq(d.hdd.writes):"—"}</div><div class="s">${t("t_hdd_sub")}</div></div>
+      ${raidTile(d.raid)}
     </div>
     <div class="card"><header><h4>${t("c_flush")}</h4></header><div class="body">${flush}</div></div>
     <div class="card"><header><h4>${t("c_chart")}</h4><span class="small">${t("c_chart_sub")}</span></header>
       <div class="body"><div class="chart" id="chart"></div></div></div>
+    ${hddCard(d, running, paused)}
     <div class="card"><header><h4>${t("c_stats")}</h4><span class="small">${t("c_stats_sub")}</span></header>
       <div class="body" style="overflow-x:auto"><table>
         <thead><tr><th>${t("th_period")}</th><th>${t("th_ratio")}</th><th>${t("th_hits")}</th><th>${t("th_misses")}</th><th>${t("th_bhits")}</th><th>${t("th_bmisses")}</th><th>${t("th_bypassed")}</th></tr></thead>
@@ -583,18 +602,53 @@ function renderDevice(d){
     </div>${paused?`<p class="small" style="margin:12px 0 0">${t("wp_paused_note")}</p>`:""}
     <p class="small" style="margin:12px 0 0">${t("wp_help")}</p>
     <p class="small" style="margin:12px 0 0">${t("reboot_note")}</p></div></div>`;
-  drawChart(S.history[d.name]||[]);
+  drawCharts(d.name);
 }
 
-function drawChart(hist){
-  const el = $("#chart"); if(!el) return;
-  const pts = hist.filter(p=>p[1]!=null);
+/* ---- hard drive activity and cache RAID */
+const fmtReq = v => v==null ? "—" : v>=10 ? fmtN(Math.round(v)) : num(v,1);
+function raidTile(r){
+  const x = {ok:["good","raid_ok"], degraded:["crit","raid_degraded"], none:["warn","raid_none"]}[r&&r.state] || ["","unknown"];
+  const sub = r && r.level ? `${esc(r.level.toUpperCase().replace("RAID","RAID "))} · ${esc(r.md)}${r.missing!=null?` · ${t("raid_count",{ok:r.disks-r.missing,n:r.disks})}`:""}` : "—";
+  return `<div class="tile"><div class="k">${t("t_raid")}</div><div class="v ${x[0]}">${t(x[1])}</div><div class="s">${sub}</div></div>`;
+}
+/* where the activity comes from: "volume" counts what goes through bcache, "disks" everything they receive */
+function hddHint(d, running, paused){
+  const a = d.hdd, v = a.volume, QUIET_REQ = 30;
+  if(running) return t("h_flush");
+  if(a.writes + a.reads < QUIET_REQ) return t("h_quiet");
+  if(v && v.writes + v.reads < QUIET_REQ) return t("h_other");
+  if(paused) return t("h_direct");
+  return d.dirty_bytes && d.writeback_running!=="0" ? t("h_trickle") : t("h_access");
+}
+function hddCard(d, running, paused){
+  const a = d.hdd;
+  const row = (n,x) => `<tr><td>${n}</td><td>${fmtReq(x.writes)}</td><td>${fmtReq(x.reads)}</td><td>${fmtReq(x.flushes)}</td></tr>`;
+  return `<div class="card"><header><h4>${t("c_hdd")}</h4><span class="small">${t("c_hdd_sub")}</span></header><div class="body">
+    ${a ? `<p style="margin:0 0 12px">${hddHint(d, running, paused)}</p>
+      <div class="chart low" id="chartHdd"></div>
+      <div style="overflow-x:auto;margin-top:12px"><table>
+        <thead><tr><th>${t("th_disk")}</th><th>${t("th_writes")}</th><th>${t("th_reads")}</th><th>${t("th_flushes")}</th></tr></thead>
+        <tbody>${a.disks.map(x=>row(esc(x.name),x)).join("")}${a.volume?row(t("h_volume"),a.volume):""}</tbody></table></div>
+      <p class="small" style="margin:12px 0 0">${t("h_note")}</p>`
+      : `<p class="small" style="margin:0">${t((S.history[d.name]||[]).length<3?"collecting":"h_unknown")}</p>`}
+  </div></div>`;
+}
+
+function drawCharts(name){
+  const h = S.history[name]||[];
+  drawChart("#chart", h, 1, fmtBytes, t("chart_label"));
+  drawChart("#chartHdd", h, 4, v=>fmtReq(v)+" "+t("per_min"), t("chart_hdd_label"));
+}
+function drawChart(sel, hist, col, fmt, label){
+  const el = $(sel); if(!el) return;
+  const pts = hist.filter(p=>p[col]!=null).map(p=>[p[0],p[col]]);
   if(pts.length<2){ el.innerHTML = `<div class="empty" style="padding:70px 0">${t("collecting")}</div>`; return; }
-  const W = el.clientWidth, H = el.clientHeight, L=64, R=12, T=10, B=24;
+  const W = el.clientWidth, H = el.clientHeight, L=84, R=12, T=10, B=24;
   const t0 = pts[0][0], t1 = pts[pts.length-1][0];
   const max = Math.max(...pts.map(p=>p[1]), 1) * 1.1;
   const x = v => L + (v-t0)/Math.max(1,t1-t0)*(W-L-R), y = v => T + (1-v/max)*(H-T-B);
-  const grid = [0,.5,1].map(f=>{ const v=max*f, yy=y(v).toFixed(1); return `<line class="grid" x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}"/><text class="axis" x="${L-8}" y="${+yy+4}" text-anchor="end">${fmtBytes(v)}</text>`; }).join("");
+  const grid = [0,.5,1].map(f=>{ const v=max*f, yy=y(v).toFixed(1); return `<line class="grid" x1="${L}" x2="${W-R}" y1="${yy}" y2="${yy}"/><text class="axis" x="${L-8}" y="${+yy+4}" text-anchor="end">${fmt(v)}</text>`; }).join("");
   const path = pts.map((p,i)=>(i?"L":"M")+x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)).join("");
   const area = path + `L${x(t1).toFixed(1)},${y(0)}L${x(t0).toFixed(1)},${y(0)}Z`;
   const ax = `<text class="axis" x="${L}" y="${H-6}">${fmtTime(t0)}</text><text class="axis" x="${W-R}" y="${H-6}" text-anchor="end">${fmtTime(t1)}</text>`;
@@ -604,17 +658,18 @@ function drawChart(hist){
     const p = pts.reduce((a,b)=>Math.abs(b[0]-tt)<Math.abs(a[0]-tt)?b:a);
     const px = x(p[0]), py = y(p[1]);
     hov = `<line class="cross" x1="${px}" x2="${px}" y1="${T}" y2="${H-B}"/><circle class="dot" cx="${px}" cy="${py}" r="5"/>`;
-    tip = `<div class="tip" style="left:${px}px;top:${py}px"><b>${fmtBytes(p[1])}</b>${new Date(p[0]*1000).toLocaleTimeString(t("locale"))}</div>`;
+    tip = `<div class="tip" style="left:${px}px;top:${py}px"><b>${fmt(p[1])}</b>${new Date(p[0]*1000).toLocaleTimeString(t("locale"))}</div>`;
   }
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${t("chart_label")}">${grid}<path class="area" d="${area}"/><path class="line" d="${path}"/>${ax}${hov}</svg>${tip}`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">${grid}<path class="area" d="${area}"/><path class="line" d="${path}"/>${ax}${hov}</svg>${tip}`;
 }
 
 document.addEventListener("mousemove", e=>{
-  const el = $("#chart"); if(!el || !S) return;
+  if(!S || !$("#chart")) return;
+  const el = [$("#chart"),$("#chartHdd")].find(c=>c && e.clientY>=c.getBoundingClientRect().top && e.clientY<=c.getBoundingClientRect().bottom) || $("#chart");
   const r = el.getBoundingClientRect();
   const inside = e.clientX>=r.left && e.clientX<=r.right && e.clientY>=r.top && e.clientY<=r.bottom;
-  const nx = inside ? Math.max(64, Math.min(r.width-12, e.clientX-r.left)) : null;
-  if(nx!==hoverX){ hoverX = nx; const d=(S.devices||[]).find(d=>d.name===current); if(d) drawChart(S.history[d.name]||[]); }
+  const nx = inside ? Math.max(84, Math.min(r.width-12, e.clientX-r.left)) : null;
+  if(nx!==hoverX){ hoverX = nx; const d=(S.devices||[]).find(d=>d.name===current); if(d) drawCharts(d.name); }
 });
 window.addEventListener("resize", ()=>S && render());
 
@@ -646,14 +701,14 @@ document.addEventListener("click", e=>{
       break;
     case "flush": {
       const restore = d.writeback_percent>0 ? d.writeback_percent : S.default_writeback_percent;
-      const after = q.enabled && q.in_window ? t("m_after_pause") : t("m_after_restore",{wp: isPaused(d.name)?q.paused[d.name]:restore});
+      const after = d.after_flush==="pause" ? t("m_after_pause") : d.after_flush==="protect" ? t("then_protect") : t("m_after_restore",{wp: isPaused(d.name)?q.paused[d.name]:restore});
       openModal(t("m_flush_title",{dev:d.name}),
         `<p>${t("m_flush_1",{size:fmtBytes(d.dirty_bytes)})}</p><p>${t("m_flush_2",{after})}</p>`,
         t("flush_btn"), ()=>act("api/flush",{device:d.name}));
       break;
     }
     case "cancel":
-      openModal(t("m_cancel_title"), `<p>${q.enabled&&q.in_window ? t("m_cancel_pause") : t("m_cancel_restore",{wp:S.jobs[d.name].restore})}</p>`,
+      openModal(t("m_cancel_title"), `<p>${d.after_flush==="pause" ? t("m_cancel_pause") : d.after_flush==="protect" ? t("m_cancel_protect") : t("m_cancel_restore",{wp:S.jobs[d.name].restore})}</p>`,
         t("m_cancel_btn"), ()=>act("api/cancel",{device:d.name}));
       break;
     case "restore": act("api/writeback",{device:d.name,value:S.default_writeback_percent}); break;

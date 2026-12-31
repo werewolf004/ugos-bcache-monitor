@@ -23,6 +23,19 @@ sys.path.insert(0, str(REPO))
 import app  # noqa: E402
 
 DEV = "bcache0"
+RAID = {}  # what the tests want the cache RAID to be
+real_cache_raid = app.cache_raid
+app.cache_raid = lambda name: {**real_cache_raid(name), **RAID}
+
+
+def link(target, path):
+    """Symlink, or a junction on Windows (no special right needed)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(path))
+    else:
+        path.symlink_to(target, target_is_directory=True)
 
 
 def tearDownModule():
@@ -41,6 +54,9 @@ def sysfs():
 
 def restart():
     """A new process: everything in memory is lost, /data and /sys stay."""
+    app.PROTECTED.clear()
+    app.ACTIVITY.clear()
+    app.RAID_LAST.clear()
     for d in (app.JOBS, app.PAUSE_RESTORE, app.LAST_FLUSH, app.PREV_IN, app.SCHED_RETRY, app.SAVED, app.EVENTS):
         d.clear()
     app._state_written, app.STOPPING = None, False
@@ -52,6 +68,8 @@ def step(now=None):
     now = now or time.time()
     with app.LOCK:
         d = app.read_device(DEV)
+        d["raid"] = {**d["raid"], **RAID}
+        app.watch_raid(DEV, d)
         job = app.JOBS.get(DEV)
         if job and job["status"] == "running":
             if d["dirty_bytes"] <= app.DONE_BYTES:
@@ -70,6 +88,7 @@ def origin():
 
 class Base(unittest.TestCase):
     def setUp(self):
+        RAID.clear()
         shutil.rmtree(TMP / "data", ignore_errors=True)
         self.clock(12, 0)
         app.SCHED.cfg = {**app.Schedule.DEFAULT, "auto_threshold": False,
@@ -265,6 +284,178 @@ class QuietHours(Base):
     def test_automatic_threshold(self):
         for gib, gb in ((400, 50), (128, 16), (1, 1)):
             self.assertEqual(app.recommended_gb(gib * 1024**3), gb)
+
+
+class CacheRaid(Base):
+    """A cache SSD is missing: no pause, cache kept empty, then everything back once repaired."""
+
+    def fail(self):
+        RAID.update(state="degraded", md="md2", level="raid1", disks=2, missing=1)
+
+    def repair(self):
+        RAID.update(state="ok", missing=0)
+
+    def failed_during_pause(self):
+        self.cfg(enabled=True, day_mode="interval")
+        self.pause(wp=20)
+        (B / "dirty_data").write_text("900.0M\n")
+        self.fail()
+        step()
+        self.assertEqual((sysfs(), origin()), ((0, 1), "degraded"))
+        (B / "dirty_data").write_text("1.0M\n")
+        step()
+        self.assertEqual((sysfs(), app.JOBS[DEV]["then"]), ((0, 1), "protect"))
+
+    def test_failure_then_repair(self):
+        self.failed_during_pause()
+        (B / "dirty_data").write_text("60.0G\n")
+        step()
+        self.assertEqual((sysfs(), origin()), ((0, 1), None))  # stays protected, never paused
+        self.assertEqual(app.SCHED.status("en")["paused"], {})
+        self.assertEqual(app.SCHED.status("en")["protected"], {DEV: 20})
+        self.repair()
+        step()
+        self.assertEqual(sysfs(), (20, 1))
+        step()
+        self.assertEqual(origin(), "interval_start")  # the schedule applies again
+        self.assertEqual([e[2] for e in app.EVENTS if "raid" in e[2]], ["ev_raid_bad", "ev_raid_ok"])
+
+    def test_unreadable_state_keeps_the_protection(self):
+        self.failed_during_pause()
+        RAID.update(state="unknown")
+        step()
+        self.assertEqual(sysfs(), (0, 1))
+        self.assertIn(DEV, app.PROTECTED)
+
+    def test_quiet_hours_off_during_the_failure(self):
+        self.failed_during_pause()
+        self.cfg(enabled=False)
+        step()
+        self.assertEqual((sysfs(), app.PAUSE_RESTORE), ((20, 1), {}))
+
+    def test_nothing_is_changed_when_quiet_hours_are_off(self):
+        self.fail()
+        step()
+        self.assertEqual((sysfs(), origin()), ((10, 1), None))
+
+    def test_stop_and_restart_during_the_failure(self):
+        self.failed_during_pause()
+        app.release()
+        self.assertEqual(sysfs(), (20, 1))
+        restart()
+        step()
+        self.assertEqual((sysfs(), origin()), ((0, 1), "degraded"))
+        self.assertEqual(app.JOBS[DEV]["restore"], 20)
+
+    def test_crash_during_the_failure(self):
+        self.failed_during_pause()
+        restart()
+        step()
+        step()
+        self.assertEqual((sysfs(), app.JOBS[DEV]["restore"]), ((0, 1), 20))
+
+    def test_value_changed_during_the_failure(self):
+        self.failed_during_pause()
+        self.assertEqual(app.set_writeback(DEV, 25), "raid")
+        self.repair()
+        step()
+        self.assertEqual(sysfs(), (25, 1))
+
+
+class Topology(unittest.TestCase):
+    """The layout of a UGREEN NAS: partitions -> md -> LVM -> bcache, metadata of the volume on the SSDs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="bcm-topo-"))
+        dev, block = cls.root / "devices", cls.root / "block"
+
+        def disk(name, rotational, part):
+            d = dev / name
+            (d / "queue").mkdir(parents=True)
+            (d / "queue" / "rotational").write_text(f"{rotational}\n")
+            (d / part).mkdir()
+            (d / part / "partition").write_text("2\n")
+            return d / part
+
+        def virtual(name, below, **md):
+            d = dev / name
+            d.mkdir(parents=True)
+            for b in below:
+                link(b, d / "slaves" / b.name)
+            if md:
+                (d / "md").mkdir()
+                for k, v in md.items():
+                    (d / "md" / k).write_text(f"{v}\n")
+            return d
+        hdds = [disk(f"sd{x}", 1, f"sd{x}2") for x in "abcde"]
+        ssds = [disk(f"nvme{i}n1", 0, f"nvme{i}n1p2") for i in (0, 1)]
+        md1 = virtual("md1", hdds, level="raid5", raid_disks=5, degraded=0, sync_action="idle")
+        cls.md2 = virtual("md2", ssds, level="raid1", raid_disks=2, degraded=0, sync_action="idle")
+        dm0, dm1, dm2 = virtual("dm-0", [cls.md2]), virtual("dm-1", [cls.md2]), virtual("dm-2", [md1])
+        dm3 = virtual("dm-3", [dm0, dm2])
+        (dm3 / "bcache").mkdir()
+        (dm1 / "bcache").mkdir()
+        cset = dev / "cset"
+        cset.mkdir()
+        link(dm1 / "bcache", cset / "cache0")
+        link(cset, dm3 / "bcache" / "cache")
+        link(dm3 / "bcache", block / "bcache0" / "bcache")
+        cls.dev, cls.old, app.SYS_ROOT = dev, app.SYS_ROOT, cls.root
+
+    @classmethod
+    def tearDownClass(cls):
+        app.SYS_ROOT = cls.old
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        RAID.clear()
+        app.ACTIVITY.clear()
+
+    def md(self, **kw):
+        for k, v in kw.items():
+            (self.md2 / "md" / k).write_text(f"{v}\n")
+
+    def test_raid_health(self):
+        base = {"level": "raid1", "raid_disks": 2, "degraded": 0, "sync_action": "idle"}
+        for change, state, rebuild in (({}, "ok", False), ({"degraded": 1}, "degraded", False),
+                                       ({"degraded": 1, "sync_action": "recover"}, "degraded", True),
+                                       ({"sync_action": "check"}, "ok", False), ({"raid_disks": 1}, "none", False),
+                                       ({"level": "raid0"}, "none", False), ({"degraded": ""}, "unknown", False)):
+            self.md(**{**base, **change})
+            r = app.cache_raid(DEV)
+            self.assertEqual((r["state"], r["md"], r["rebuild"]), (state, "md2", rebuild), change)
+        self.md(**base)
+
+    def stat(self, name, reads, writes, flushes):
+        f = [0] * 17
+        f[0], f[4], f[15] = reads, writes, flushes
+        (self.dev / name / "stat").write_text(" ".join(map(str, f)) + "\n")
+
+    def test_activity_counts_only_the_hard_drives(self):
+        for t, k in ((1000, 0), (1030, 1)):
+            for x in "abcde":
+                self.stat(f"sd{x}", 100 + 5 * k, 200 + 50 * k, 7 * k)
+            for i in (0, 1):
+                self.stat(f"nvme{i}n1", 10**6 * k, 10**6 * k, 0)
+            self.stat("dm-3", 3 * k, 12 * k, k)
+            app.sample_activity(DEV, t)
+        a = app.activity(DEV)
+        self.assertEqual([d["name"] for d in a["disks"]], ["sda", "sdb", "sdc", "sdd", "sde"])
+        self.assertEqual((a["writes"], a["reads"], a["flushes"], a["seconds"]), (100, 10, 14, 30))
+        self.assertEqual(a["volume"], {"reads": 6, "writes": 24, "flushes": 2})
+
+    def test_activity_survives_odd_counters(self):
+        for x in "abcde":
+            self.stat(f"sd{x}", 100, 200, 0)
+        app.sample_activity(DEV, 1000)
+        self.assertIsNone(app.activity(DEV))            # one sample is not enough
+        for x in "abcde":
+            self.stat(f"sd{x}", 0, 0, 0)                # counters went back to 0
+        app.sample_activity(DEV, 1005)
+        self.assertIsNone(app.activity(DEV))
+        app.sample_activity(DEV, 900)                   # clock set back
+        self.assertEqual(len(app.ACTIVITY[DEV]), 1)
 
 
 class Web(Base):

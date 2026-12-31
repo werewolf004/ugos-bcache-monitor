@@ -70,8 +70,29 @@ en: {
         <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state (after a short stop, under 15 minutes, the pause resumes without a flush). The “Flush cache” button still works during the window.</li>
       </ul>
       <p>While paused, dirty data only exists on the SSD cache (as usual, but for longer): use a mirrored (RAID 1) cache. Settings are stored in <code>/data/schedule.json</code>.</p>`,
+  // cache RAID and hard drive activity
+  t_raid: "Cache SSDs", raid_ok: "Healthy", raid_degraded: "Degraded", raid_none: "No copy", raid_count: "{ok} of {n}", sub_raid: "Cache SSD failure",
+  raid_alert: "<b>A cache SSD of {dev} is missing</b> (RAID {md}: {ok} of {n}): data waiting to be written to the drives has no second copy any more. Check the SSDs in the UGOS Storage Manager.",
+  raid_rebuild: "Rebuild in progress.",
+  raid_protect: "Quiet hours are suspended and the cache is kept as empty as possible until the RAID is repaired: more drive noise is normal.",
+  raid_flush_now: "Flush the cache now to secure this data.",
+  raid_none_alert: "<b>The SSD cache has a single copy</b> (no mirror): if the SSD fails, data waiting to be written to the drives is lost. A pause makes that data wait longer.",
+  q_protected: "Suspended: cache SSD missing", then_protect: "then the cache is kept empty (an SSD is missing)", last_protect: " — cache kept empty (an SSD is missing)",
+  flush_help_protect: "The flush writes everything to the drives at full speed, then the cache is kept empty while an SSD is missing.",
+  m_cancel_protect: "Data already written stays written. The rest keeps being copied, because a cache SSD is missing.",
+  t_hdd: "Hard drive writes", t_hdd_sub: "per minute and per drive", per_min: "/min",
+  c_hdd: "Hard drive activity · last 30 minutes", c_hdd_sub: "writes per minute and per drive, 1 min average", chart_hdd_label: "Hard drive writes per minute over time",
+  th_disk: "Drive", th_writes: "Writes/min", th_reads: "Reads/min", th_flushes: "Syncs/min", h_volume: "This volume (through bcache)",
+  h_flush: "<b>Flush running</b>: this activity is normal and will stop at the end.",
+  h_quiet: "<b>The drives are almost idle.</b>",
+  h_other: "<b>The drives are working, but not for this volume</b>: UGOS system, another volume, or a RAID check.",
+  h_direct: "<b>Writeback is paused, the activity comes from somewhere else</b>: files read outside the cache, or large writes sent straight to the drives.",
+  h_trickle: "<b>Writeback is running</b>: bcache copies dirty data drop by drop, on top of the apps that use the drives.",
+  h_access: "<b>Apps are using the drives</b>: files read outside the cache, or large writes sent straight to them.",
+  h_note: "One write on a RAID5 volume means several reads and writes on the drives. Syncs write no data, but every drive receives them.",
+  h_unknown: "Hard drives of this volume not found.",
   orig_manual: "Manual flush", orig_schedule_start: "Quiet hours start", orig_schedule_end: "Quiet hours end",
-  orig_safety: "Safety threshold reached", orig_schedule_off: "Quiet hours disabled", orig_interval: "Periodic flush", orig_interval_start: "Daytime pause",
+  orig_safety: "Safety threshold reached", orig_schedule_off: "Quiet hours disabled", orig_degraded: "Cache SSD failure", orig_interval: "Periodic flush", orig_interval_start: "Daytime pause",
   // device page
   disks: "Drives", cache: "cache",
   paused_alert: "<b>Writeback paused</b> (quiet hours until {end}): the hard drives stay idle, writes accumulate on the SSD. Immediate flush if they reach {gb} GB.",
@@ -176,8 +197,29 @@ fr: {
         <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état (après un arrêt court, moins de 15 minutes, la pause reprend sans vidage). Le bouton « Vider le cache » reste utilisable pendant la plage.</li>
       </ul>
       <p>Pendant la pause, les données en attente n'existent que sur le cache SSD (comme en temps normal, mais plus longtemps) : utilisez un cache en miroir (RAID 1). Le réglage est enregistré dans <code>/data/schedule.json</code>.</p>`,
+  // RAID du cache et activité des disques durs
+  t_raid: "SSD du cache", raid_ok: "Sain", raid_degraded: "Dégradé", raid_none: "Sans copie", raid_count: "{ok} sur {n}", sub_raid: "SSD du cache en panne",
+  raid_alert: "<b>Un SSD du cache de {dev} manque</b> (RAID {md} : {ok} sur {n}) : les données en attente d'écriture sur les disques n'ont plus de copie. Vérifiez les SSD dans le Gestionnaire de stockage d'UGOS.",
+  raid_rebuild: "Reconstruction en cours.",
+  raid_protect: "La plage silencieuse est suspendue et le cache est gardé aussi vide que possible jusqu'à la réparation du RAID : il est normal d'entendre davantage les disques.",
+  raid_flush_now: "Videz le cache maintenant pour mettre ces données à l'abri.",
+  raid_none_alert: "<b>Le cache SSD n'a qu'un seul exemplaire</b> (pas de miroir) : si le SSD tombe en panne, les données en attente sont perdues. Une pause les fait attendre plus longtemps.",
+  q_protected: "Suspendue : un SSD du cache manque", then_protect: "puis cache gardé vide (un SSD manque)", last_protect: " — cache gardé vide (un SSD manque)",
+  flush_help_protect: "Le vidage écrit tout sur les disques à pleine vitesse, puis le cache est gardé vide tant qu'un SSD manque.",
+  m_cancel_protect: "Ce qui est déjà écrit le reste. La suite continue d'être recopiée, car un SSD du cache manque.",
+  t_hdd: "Écritures disques durs", t_hdd_sub: "par minute et par disque", per_min: "/min",
+  c_hdd: "Activité des disques durs · 30 dernières minutes", c_hdd_sub: "écritures par minute et par disque, moyenne sur 1 min", chart_hdd_label: "Écritures par minute sur les disques durs dans le temps",
+  th_disk: "Disque", th_writes: "Écritures/min", th_reads: "Lectures/min", th_flushes: "Synchros/min", h_volume: "Ce volume (via bcache)",
+  h_flush: "<b>Vidage en cours</b> : cette activité est normale et s'arrêtera à la fin.",
+  h_quiet: "<b>Les disques sont presque au repos.</b>",
+  h_other: "<b>Les disques travaillent, mais pas pour ce volume</b> : système UGOS, autre volume ou vérification du RAID.",
+  h_direct: "<b>La recopie est en pause, l'activité vient d'ailleurs</b> : fichiers lus hors du cache, ou grosses écritures envoyées directement aux disques.",
+  h_trickle: "<b>La recopie est active</b> : bcache copie les données en attente au compte-gouttes, en plus des applications qui utilisent les disques.",
+  h_access: "<b>Des applications utilisent les disques</b> : fichiers lus hors du cache, ou grosses écritures envoyées directement aux disques.",
+  h_note: "Une écriture sur un volume en RAID5 demande plusieurs lectures et écritures sur les disques. Les synchros n'écrivent pas de données, mais chaque disque les reçoit.",
+  h_unknown: "Disques durs de ce volume introuvables.",
   orig_manual: "Vidage manuel", orig_schedule_start: "Début de la plage silencieuse", orig_schedule_end: "Fin de la plage silencieuse",
-  orig_safety: "Seuil de sécurité atteint", orig_schedule_off: "Plage silencieuse désactivée", orig_interval: "Vidage périodique", orig_interval_start: "Pause de journée",
+  orig_safety: "Seuil de sécurité atteint", orig_schedule_off: "Plage silencieuse désactivée", orig_degraded: "SSD du cache en panne", orig_interval: "Vidage périodique", orig_interval_start: "Pause de journée",
   disks: "Disques", cache: "cache",
   paused_alert: "<b>Recopie en pause</b> (plage silencieuse jusqu'à {end}) : les disques durs restent au repos, les écritures s'accumulent sur le SSD. Vidage immédiat si elles atteignent {gb} Go.",
   settings_btn: "Réglages",
@@ -285,6 +327,8 @@ en: h => `
     <p><b>What:</b> the <b>Quiet hours</b> page pauses writeback (<code>writeback_running=0</code>) at set times, with a fast flush at the start and at the end, and an immediate flush above the safety threshold.</p>
     <h4>Disable</h4><p>Uncheck “Enable quiet hours” and save: if writeback is paused, the container flushes the cache and goes back to normal. Stopping the container also puts writeback back to normal. Only a brutal stop (<code>docker kill</code>, crash) can leave it paused: start the container again, or restore it by hand:</p>
     ${h.cmd(BCACHE_RESET)}
+    <p><b>If a cache SSD fails:</b> with quiet hours enabled, the cache is flushed at once, the pause is refused and <code>writeback_percent</code> stays at 0 until the RAID is repaired. Everything then goes back to normal by itself. To check the RAID (<code>[UU]</code> = both SSDs are there, <code>[U_]</code> = one is missing):</p>
+    ${h.cmd("cat /proc/mdstat")}
     <h4>Leads that did not help (for reference)</h4>
     <p>A longer RAID bitmap delay (<code>/sys/block/mdN/md/bitmap/time_base</code>, 5 → 60 s) made no difference. noatime reduces the amount of writes but not the trickle itself.</p>
   </div></div>
@@ -332,6 +376,8 @@ fr: h => `
     <p><b>Quoi :</b> la page <b>Plage silencieuse</b> met la recopie en pause (<code>writeback_running=0</code>) aux heures choisies, avec un vidage rapide au début et à la fin, et un vidage immédiat au-delà du seuil de sécurité.</p>
     <h4>Désactiver</h4><p>Décocher « Activer la plage silencieuse » puis Enregistrer : si la recopie est en pause, le conteneur vide le cache et remet le fonctionnement normal. Arrêter le conteneur remet aussi la recopie en fonctionnement normal. Seul un arrêt brutal (<code>docker kill</code>, plantage) peut la laisser en pause : relancer le conteneur, ou remettre à la main :</p>
     ${h.cmd(BCACHE_RESET)}
+    <p><b>Si un SSD du cache tombe en panne :</b> plage silencieuse activée, le cache est vidé tout de suite, la pause est refusée et <code>writeback_percent</code> reste à 0 jusqu'à la réparation du RAID. Tout revient ensuite à la normale. Pour vérifier le RAID (<code>[UU]</code> = les deux SSD sont là, <code>[U_]</code> = il en manque un) :</p>
+    ${h.cmd("cat /proc/mdstat")}
     <h4>Pistes sans effet (pour mémoire)</h4>
     <p>Allonger le délai du bitmap RAID (<code>/sys/block/mdN/md/bitmap/time_base</code>, 5 → 60 s) n'a rien changé. noatime réduit la quantité d'écritures, mais pas le goutte-à-goutte lui-même.</p>
   </div></div>

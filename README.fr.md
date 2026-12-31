@@ -11,6 +11,8 @@ et définir une **plage silencieuse** pour que les disques durs arrêtent de gra
 - Courbe des données en attente sur les 30 dernières minutes.
 - **Vider le cache** : passe `writeback_percent` à 0, surveille `dirty_data`, puis restaure la valeur d'avant.
 - **Plage silencieuse** : met en pause la recopie vers les disques durs aux heures choisies (voir plus bas).
+- **Protection en cas de panne d'un SSD du cache** : si un SSD du cache en RAID 1 lâche, la plage silencieuse est suspendue et le cache est gardé vide.
+- **Activité des disques durs** : écritures, lectures et synchros par minute et par disque, et si elles viennent de ce volume.
 - Réglage de `writeback_percent` (1 à 40, limite du noyau).
 - Vérification noatime des volumes, et page Documentation intégrée avec des commandes à copier pour vérifier et annuler chaque modification.
 - Page de connexion web (compatible avec les gestionnaires de mots de passe), interface en français et en anglais.
@@ -58,6 +60,19 @@ le bon état. À l'arrêt ou à la mise à jour du conteneur, la recopie est d'a
 car plus rien ne surveillerait le seuil de sécurité ; s'il repart dans les 15 minutes, la pause reprend sans
 vidage. Seul un arrêt brutal (`docker kill`, plantage) peut laisser la recopie en pause : relancez le conteneur, ou
 suivez la page Documentation pour la rétablir à la main. Pendant la pause, les données en attente n'existent que sur le cache SSD : utilisez un cache en miroir (RAID 1).
+
+## Si un SSD du cache tombe en panne
+
+Quand des données attendent sur le cache SSD, leur seule copie est sur l'autre SSD du RAID 1. La santé de ce RAID est lue
+toutes les 5 s dans `/sys/block/md*/md/`. Quand un SSD manque, ou pendant la reconstruction de son remplaçant :
+- l'interface affiche une alerte rouge, et l'évènement est noté dans le journal ;
+- **plage silencieuse activée** : le cache est vidé tout de suite, la pause est refusée, et `writeback_percent` reste à 0
+  pour que les nouvelles données arrivent au plus vite sur les disques (il est normal de les entendre davantage) ;
+- **plage silencieuse désactivée** : rien n'est modifié, utilisez le bouton « Vider le cache » ;
+- une fois le RAID réparé, le planning et le `writeback_percent` d'avant reviennent tout seuls.
+
+Un cache avec un seul SSD affiche un avertissement, mais la plage silencieuse reste disponible. Cet outil ne remplace pas
+les alertes du Gestionnaire de stockage d'UGOS, et il ne surveille pas le RAID des disques durs.
 
 ## Installation
 
@@ -131,6 +146,7 @@ vous préférez mettre à jour à la main. Images publiées pour amd64 et arm64.
 | `BCM_DATA` | `/data` | dossier des données persistantes |
 | `TZ` | — | fuseau horaire de la plage silencieuse (sinon celui du NAS, grâce à `pid: host`) |
 | `BCM_DEMO` | `0` | `1` simule deux volumes bcache |
+| `BCM_DEMO_DEGRADED` | `0` | avec `BCM_DEMO` : `1` simule une panne d'un SSD du cache |
 
 ## Tester sans NAS (mode démo)
 ```
@@ -156,6 +172,11 @@ rest:
         unit_of_measurement: "%"
       - name: "Cache SSD etat"
         value_template: "{{ value_json.devices[0].state }}"
+      - name: "Cache SSD RAID"          # ok, degraded, none ou unknown : pratique pour une alerte
+        value_template: "{{ value_json.devices[0].raid.state }}"
+      - name: "Ecritures disques durs"
+        value_template: "{{ (value_json.devices[0].hdd or {}).writes | default(0) }}"
+        unit_of_measurement: "/min"
 
 rest_command:
   vider_cache_ssd:

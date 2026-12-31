@@ -16,10 +16,14 @@ Environment variables:
                                  keep arriving, the cache is almost never exactly empty)
   BCM_HOST_PROC                  host /proc entry used with "pid: host" (/proc/1)
   BCM_DEMO=1                     simulate two bcache devices (to try it without a NAS)
+  BCM_DEMO_DEGRADED=1            with BCM_DEMO: simulate a failed cache SSD
 
 Quiet hours (set in the UI, stored in /data/schedule.json): during the window, writeback from the SSD to
 the hard drives is paused (writeback_running=0) after a fast flush, so the drives stop seeking every few
 seconds; immediate flush if dirty data reaches a safety threshold; flush then back to normal at the end.
+
+If the RAID of the cache SSDs is degraded, dirty data has no second copy any more: quiet hours are suspended
+and the cache is kept as empty as possible until the RAID is healthy again.
 
 When the container stops, writeback goes back to normal, because nobody watches the safety threshold any more.
 /data/state.json remembers what was changed, so the next start can pick up where it left off.
@@ -42,7 +46,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -148,7 +152,19 @@ MSG = {
     "wp_set": ("writeback_percent réglé à {v} sur {dev}.", "writeback_percent set to {v} on {dev}."),
     "wp_later": ("writeback_percent {v} sera appliqué à la fin de la pause (plage silencieuse).",
                  "writeback_percent {v} will be applied when the pause ends (quiet hours)."),
+    "flush_started_protect": ("Vidage lancé sur {dev}. Un SSD du cache manque : le cache sera ensuite gardé vide.",
+                              "Flush started on {dev}. A cache SSD is missing: the cache will then be kept empty."),
+    "cancel_protect": ("Un SSD du cache manque : les données continuent d'être recopiées sur les disques.",
+                       "A cache SSD is missing: data keeps being copied to the drives."),
+    "wp_later_raid": ("writeback_percent {v} sera appliqué quand le RAID des SSD du cache sera réparé.",
+                      "writeback_percent {v} will be applied once the RAID of the cache SSDs is repaired."),
     # quiet hours log
+    "orig_degraded": ("SSD du cache en panne", "Cache SSD failure"),
+    "ev_raid_bad": ("RAID des SSD du cache dégradé ({md} : {ok} sur {n}) : les données en attente n'ont plus de copie.",
+                    "RAID of the cache SSDs degraded ({md}: {ok} of {n}): dirty data has no second copy."),
+    "ev_raid_ok": ("RAID des SSD du cache réparé ({md}).", "RAID of the cache SSDs repaired ({md})."),
+    "ev_done_protect": ("Cache vidé en {s} s ; il est gardé vide tant qu'un SSD manque.",
+                        "Cache flushed in {s} s; it is kept empty while an SSD is missing."),
     "orig_manual": ("Vidage manuel", "Manual flush"),
     "orig_schedule_start": ("Début de la plage silencieuse", "Quiet hours start"),
     "orig_schedule_end": ("Fin de la plage silencieuse", "Quiet hours end"),
@@ -237,6 +253,111 @@ def block_size(d):
     return int(s) * 512 if s and s.isdigit() else None
 
 
+# ---------------------------------------------------------------- drives behind a volume
+REDUNDANT = ("raid1", "raid10", "raid5", "raid4", "raid6")
+
+
+def topology(d):
+    """Walk down from a block device (LVM -> md -> partitions). Returns its md arrays and its physical disks,
+    as {name: sysfs folder}."""
+    mds, disks, todo, seen = {}, {}, [d], set()
+    while todo:
+        d = todo.pop()
+        try:
+            d = d.resolve()
+            if (d / "partition").exists():
+                d = d.parent
+            if d.name in seen:
+                continue
+            seen.add(d.name)
+            below = list((d / "slaves").iterdir()) if (d / "slaves").is_dir() else []
+        except OSError:
+            continue
+        if (d / "md").is_dir():
+            mds[d.name] = d
+        if below:
+            todo += below
+        elif not (d / "md").is_dir():
+            disks[d.name] = d
+    return mds, disks
+
+
+def cache_raid(name):
+    """Health of the RAID that holds the SSD cache. state: "ok" (every copy is there), "degraded" (an SSD is
+    missing, or its replacement is still being rebuilt), "none" (a single copy by design) or "unknown"."""
+    if DEMO and SIM:
+        return SIM.raid(name)
+    res = {"state": "unknown", "md": None, "level": None, "disks": None, "missing": None, "rebuild": False}
+    try:
+        cache = (bdir(name) / "cache" / "cache0").resolve(strict=True).parent
+    except OSError:
+        return res
+    mds, disks = topology(cache)
+    if not mds:
+        return {**res, "state": "none"} if disks else res
+    found = []
+    for n, d in mds.items():
+        level, total, missing = rd(d / "md" / "level"), to_int(rd(d / "md" / "raid_disks")), to_int(rd(d / "md" / "degraded"))
+        if not level or total is None:
+            state = "unknown"
+        elif level not in REDUNDANT or total < 2:
+            state = "none"
+        else:
+            state = "unknown" if missing is None else "degraded" if missing > 0 else "ok"
+        found.append({"state": state, "md": n, "level": level, "disks": total, "missing": missing,
+                      "rebuild": rd(d / "md" / "sync_action") == "recover"})
+    return min(found, key=lambda f: ("degraded", "none", "unknown", "ok").index(f["state"]))
+
+
+def io_counters(name):
+    """Requests completed since boot, as (reads, writes, flushes): {disk: ...} for the hard drives behind the
+    volume, and the same for the volume itself (what goes through bcache)."""
+    if DEMO and SIM:
+        return SIM.counters(name)
+
+    def stat(d):
+        f = (rd(d / "stat") or "").split()
+        return (int(f[0]), int(f[4]), int(f[15]) if len(f) > 15 else 0) if len(f) > 4 else None
+    try:
+        backing = bdir(name).resolve(strict=True).parent
+    except OSError:
+        return {}, None
+    if backing.name == name:
+        return {}, None
+    hdds = {n: stat(d) for n, d in topology(backing)[1].items() if rd(d / "queue" / "rotational") == "1"}
+    return {n: c for n, c in sorted(hdds.items()) if c}, stat(backing)
+
+
+ACTIVITY = {}  # device -> samples (time, hard drive counters, volume counters) of the last minute
+
+
+def sample_activity(name, now):
+    q = ACTIVITY.setdefault(name, collections.deque())
+    if q and not 0 <= now - q[-1][0] < 60:  # clock change, or a gap (NAS asleep): start again
+        q.clear()
+    q.append((now, *io_counters(name)))
+    while now - q[0][0] > 60 + SAMPLE_SECONDS / 2:
+        q.popleft()
+
+
+def activity(name):
+    """Hard drive activity, in requests per minute, averaged over the last minute. None if unknown."""
+    q = list(ACTIVITY.get(name) or ())
+    if len(q) < 2:
+        return None
+    (t0, d0, v0), (t1, d1, v1) = q[0], q[-1]
+
+    def rate(a, b):
+        if not a or not b or any(y < x for x, y in zip(a, b)):
+            return None
+        return dict(zip(("reads", "writes", "flushes"), (round((y - x) * 60 / (t1 - t0), 1) for x, y in zip(a, b))))
+    disks = [{"name": n, **x} for n in d1 if (x := rate(d0.get(n), d1[n]))]
+    if t1 <= t0 or not disks:
+        return None
+    avg = {k: round(sum(x[k] for x in disks) / len(disks), 1) for k in ("reads", "writes", "flushes")}
+    return {**avg, "disks": disks, "volume": rate(v0, v1), "seconds": round(t1 - t0)}
+
+
 def device_info(name):
     b = bdir(name)
     info = {"name": name, "size": block_size(SYS_ROOT / "block" / name),
@@ -284,6 +405,7 @@ def read_device(name):
         row["bypassed"] = rd(sd / "bypassed")
         stats[s] = row
     d["stats"] = stats
+    d["raid"] = cache_raid(name)
     return d
 
 
@@ -363,6 +485,8 @@ EVENTS = collections.deque(maxlen=40)
 SCHED_RETRY = {}  # device -> time of the last failure (wait 5 min before retrying)
 LAST_FLUSH = {}   # device -> end of the last flush (daytime "interval" mode counts from there)
 PREV_IN = {}      # device -> were we in the quiet hours window at the previous tick
+PROTECTED = set() # devices kept flushed because a cache SSD is missing (value to restore: PAUSE_RESTORE)
+RAID_LAST = {}    # device -> last known state of the RAID of its cache
 SAVED = {}        # state left by the previous run, per device, until recover() has dealt with it
 RESUME_SECONDS = 900  # restarted within this time: the pause resumes without a flush
 _state_written = None
@@ -410,6 +534,32 @@ def log_event(name, key, **kw):
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {name}: {tr('en', key, kw)}", flush=True)
 
 
+def degraded(name, d=None):
+    """Is an SSD of the cache missing? If the state cannot be read any more, the last known one counts."""
+    state = (d["raid"] if d else cache_raid(name))["state"]
+    return (RAID_LAST.get(name) if state == "unknown" else state) == "degraded"
+
+
+def after_flush(name, d=None):
+    """What comes once the cache is empty: "pause", "normal", or "protect" (cache kept empty)."""
+    if SCHED.cfg["enabled"] and degraded(name, d):
+        return "protect"
+    return "pause" if SCHED.wants_pause() else "normal"
+
+
+def watch_raid(name, d):
+    """Log the changes of health of the cache RAID."""
+    raid = d["raid"]
+    before, state = RAID_LAST.get(name), raid["state"]
+    if state == "unknown":
+        return
+    RAID_LAST[name] = state
+    if state == "degraded" and before != "degraded":
+        log_event(name, "ev_raid_bad", md=raid["md"], n=raid["disks"], ok=raid["disks"] - raid["missing"])
+    elif state == "ok" and before == "degraded":
+        log_event(name, "ev_raid_ok", md=raid["md"])
+
+
 def _start_flush(name, origin):
     """Call with LOCK. A flush also restarts writeback if quiet hours had stopped it."""
     job = JOBS.get(name)
@@ -424,6 +574,7 @@ def _start_flush(name, origin):
     if d["writeback_running"] == "0":
         write_attr(name, "writeback_running", 1)
     PAUSE_RESTORE.pop(name, None)
+    PROTECTED.discard(name)
     SAVED.pop(name, None)
     JOBS[name] = {"status": "running", "started": time.time(), "ended": None, "origin": origin,
                   "start_bytes": d["dirty_bytes"] or 0, "last_bytes": d["dirty_bytes"] or 0,
@@ -437,13 +588,16 @@ def _settle(name, job):
     """End (or cancellation) of a flush, with LOCK: pause during quiet hours, otherwise back to normal.
     While paused, writeback_percent stays at 0: bcache then drains within seconds the batch of keys it
     already holds in memory (at 10 % it would trickle them for tens of minutes - the seeking noise)."""
-    if SCHED.wants_pause():
+    then = after_flush(name)
+    if then == "protect":  # writeback_percent stays at 0 and writeback runs: new data leaves the SSD at once
+        PAUSE_RESTORE[name] = job["restore"]
+        PROTECTED.add(name)
+    elif then == "pause":
         write_attr(name, "writeback_running", 0)
         PAUSE_RESTORE[name] = job["restore"]
-        job["then"] = "pause"
     else:
         write_attr(name, "writeback_percent", job["restore"])
-        job["then"] = "normal"
+    job["then"] = then
 
 
 def start_flush(name, origin="manual"):
@@ -473,7 +627,7 @@ def set_writeback(name, value):
         if name in PAUSE_RESTORE:  # paused: applied at the end of quiet hours
             PAUSE_RESTORE[name] = value
             save_state()
-            return "later"
+            return "raid" if name in PROTECTED else "later"
         write_attr(name, "writeback_percent", value)
         return "now"
 
@@ -495,12 +649,12 @@ def recover(name, d, now):
             if restore:
                 PAUSE_RESTORE[name] = restore
         elif wp == 0 and restore:  # killed during a flush
-            if SCHED.wants_pause():
+            if after_flush(name, d) == "pause":
                 PAUSE_RESTORE[name] = restore  # schedule_tick starts the flush again, then pauses
             else:
                 write_attr(name, "writeback_percent", restore)
                 log_event(name, "ev_recovered", wp=restore)
-        elif (wp and 0 <= now - old["stopped"] < RESUME_SECONDS and SCHED.wants_pause()
+        elif (wp and 0 <= now - old["stopped"] < RESUME_SECONDS and after_flush(name, d) == "pause"
               and dirty is not None and dirty < SCHED.threshold_gb(d) * UNITS["G"]):
             # clean stop during a pause, a moment ago (update, restart): no need to wake the drives with a flush
             PAUSE_RESTORE[name] = wp
@@ -524,7 +678,7 @@ def release():
     with LOCK:
         STOPPING = True
         todo = {n: (j["restore"], False) for n, j in JOBS.items() if j["status"] in ("running", "error")}
-        todo.update({n: (wp, True) for n, wp in PAUSE_RESTORE.items()})
+        todo.update({n: (wp, n not in PROTECTED) for n, wp in PAUSE_RESTORE.items()})
         left, inw = {}, SCHED.in_window()
         for name, (wp, was_paused) in todo.items():
             try:
@@ -559,7 +713,14 @@ def schedule_tick(name, d, now):
     entering = inw and PREV_IN.get(name) is False
     PREV_IN[name] = inw
     try:
-        if not cfg["enabled"]:
+        if name in PROTECTED:
+            if not cfg["enabled"] or not degraded(name, d):  # repaired: the next turn applies the schedule again
+                write_attr(name, "writeback_percent", PAUSE_RESTORE.get(name, DEFAULT_WP))
+                PROTECTED.discard(name)
+                PAUSE_RESTORE.pop(name, None)
+        elif cfg["enabled"] and degraded(name, d):
+            _start_flush(name, "degraded")
+        elif not cfg["enabled"]:
             if paused and name in PAUSE_RESTORE:
                 _start_flush(name, "schedule_off")
         elif SCHED.wants_pause():
@@ -596,11 +757,19 @@ def monitor_loop():
                 continue
             hist = HISTORY.setdefault(name, [])
             tot = d["stats"]["stats_total"]
-            hist.append([int(now), d["dirty_bytes"], tot["cache_hits"], tot["cache_misses"]])
+            try:
+                sample_activity(name, now)
+                hdd = activity(name) or {}
+            except Exception as e:  # noqa: BLE001 - only a display, must not stop the monitoring
+                hdd = {}
+                print(f"{name}: cannot read the drive activity: {e!r}", flush=True)
+            hist.append([int(now), d["dirty_bytes"], tot["cache_hits"], tot["cache_misses"],
+                         hdd.get("writes"), hdd.get("reads")])
             del hist[:-HISTORY_POINTS]
             with LOCK:
                 if STOPPING:
                     return
+                watch_raid(name, d)
                 job = JOBS.get(name)
                 if job and job["status"] == "running":
                     job["last_bytes"] = d["dirty_bytes"]
@@ -610,9 +779,11 @@ def monitor_loop():
                             _settle(name, job)
                             job.update(status="done", ended=now)
                             LAST_FLUSH[name] = now
-                            if job["origin"] != "manual" or job["then"] == "pause":
+                            if job["origin"] != "manual" or job["then"] != "normal":
                                 dur = int(now - job["started"])
-                                if job["then"] == "pause" and SCHED.in_window():
+                                if job["then"] == "protect":
+                                    log_event(name, "ev_done_protect", s=dur)
+                                elif job["then"] == "pause" and SCHED.in_window():
                                     log_event(name, "ev_done_pause", s=dur, end=SCHED.current_end() or "?")
                                 elif job["then"] == "pause":
                                     log_event(name, "ev_done_interval", s=dur, h=SCHED.cfg["interval_h"])
@@ -644,6 +815,10 @@ class Simulator:
         }
         self.dev = {"bcache0": {"dirty": 37.4 * G, "hits": 18_420_331, "misses": 2_903_117, "cap": 60 * G},
                     "bcache1": {"dirty": 0.0, "hits": 1_204_552, "misses": 611_090, "cap": 4 * G}}
+        self.degraded = os.environ.get("BCM_DEMO_DEGRADED", "0") == "1"
+        self.io = {n: {f"sd{x}": [90_000, 400_000, 9_000] for x in disks} for n, disks in
+                   (("bcache0", "abcde"), ("bcache1", "fg"))}
+        self.vol = {n: [70_000, 200_000, 9_000] for n in self.dev}
         for name in self.dev:
             b = self.root / "block" / name / "bcache"
             for s in STATS:
@@ -672,6 +847,13 @@ class Simulator:
             if name == "bcache0":
                 s["dirty"] = min(s["cap"], s["dirty"] + random.uniform(0, 60) * UNITS["M"])
             rate = ("4.0k" if s["dirty"] else "0") if running else "0"
+        # requests on the hard drives in 2 s: flush, trickle of small writes, or almost nothing while paused
+        flush, trickle = wp == 0 and running and s["dirty"] > 0, running and s["dirty"] > 0
+        for c in self.io[name].values():
+            c[1] += random.randint(900, 1100) if flush else random.randint(6, 10) if trickle else random.random() < 0.12
+            c[0] += random.randint(300, 400) if flush else random.randint(2, 4) if trickle else random.random() < 0.05
+            c[2] += random.random() < 0.4
+        self.vol[name][1] += 2000 if flush else 1 if trickle else 0
         s["hits"] += random.randint(900, 2400)
         s["misses"] += random.randint(60, 420)
         self.w(b, "dirty_data", hprint(s["dirty"]))
@@ -686,6 +868,14 @@ class Simulator:
                     "cache_bypass_hits": h // 40, "cache_bypass_misses": m // 9, "bypassed": hprint(h * 9000)}
             for k, v in vals.items():
                 self.w(b / st, k, v)
+
+    def raid(self, name):
+        bad = self.degraded and name == "bcache0"
+        return {"state": "degraded" if bad else "ok", "md": "md2" if name == "bcache0" else "md3", "level": "raid1",
+                "disks": 2, "missing": int(bad), "rebuild": False}
+
+    def counters(self, name):
+        return {n: tuple(c) for n, c in self.io[name].items()}, tuple(self.vol[name])
 
     @staticmethod
     def system():
@@ -1080,12 +1270,13 @@ class Schedule:
 
     def status(self, lang):
         with LOCK:
-            paused = dict(PAUSE_RESTORE)
+            paused = {k: v for k, v in PAUSE_RESTORE.items() if k not in PROTECTED}
+            protected = {k: v for k, v in PAUSE_RESTORE.items() if k in PROTECTED}
         n = self.now()
         on, st, en = self.day(n.weekday())
         return {**self.cfg, "now": n.strftime("%H:%M"), "weekday": n.weekday(), "tz": self.tz_name,
                 "in_window": self.in_window(), "until": self.current_end(),
-                "today": {"on": on, "start": st, "end": en}, "paused": paused,
+                "today": {"on": on, "start": st, "end": en}, "paused": paused, "protected": protected,
                 "thresholds": self.thresholds(), "safety_ratio": SAFETY_RATIO,
                 "next_flush": {k: LAST_FLUSH[k] + self.cfg["interval_h"] * 3600 for k in paused
                                if k in LAST_FLUSH and self.cfg["day_mode"] == "interval"},
@@ -1205,7 +1396,9 @@ class Handler(BaseHTTPRequestHandler):
             devices = []
             for n in list_devices():
                 try:
-                    devices.append(read_device(n))
+                    d = read_device(n)
+                    d["hdd"], d["after_flush"] = activity(n), after_flush(n, d)
+                    devices.append(d)
                 except Exception as e:  # noqa: BLE001
                     devices.append({"name": n, "error": str(e)})
             with LOCK:
@@ -1270,16 +1463,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.msg(400, "unknown_device")
             if self.path == "/api/flush":
                 r = start_flush(name)
-                return self.msg(200, "flush_started_pause", dev=name) if SCHED.wants_pause() \
-                    else self.msg(200, "flush_started", dev=name, wp=r)
+                then = after_flush(name)
+                return self.msg(200, "flush_started" if then == "normal" else "flush_started_" + then, dev=name, wp=r)
             if self.path == "/api/cancel":
                 job = cancel_flush(name)
-                return self.msg(200, "cancel_pause") if job["then"] == "pause" \
-                    else self.msg(200, "cancel_restore", wp=job["restore"])
+                return self.msg(200, "cancel_restore" if job["then"] == "normal" else "cancel_" + job["then"],
+                                wp=job["restore"])
             if self.path == "/api/writeback":
                 v = body.get("value")
                 when = set_writeback(name, v)
-                return self.msg(200, "wp_set" if when == "now" else "wp_later", v=v, dev=name)
+                return self.msg(200, {"now": "wp_set", "later": "wp_later", "raid": "wp_later_raid"}[when], v=v, dev=name)
         except AppError as e:
             return self.fail(e)
         self.msg(404, "not_found")

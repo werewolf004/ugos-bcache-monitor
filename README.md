@@ -11,6 +11,8 @@ A small web interface to **monitor** the SSD cache (bcache) of a UGREEN NAS, **f
 - Dirty data chart over the last 30 minutes.
 - **Flush cache**: sets `writeback_percent` to 0, watches `dirty_data`, then restores the previous value.
 - **Quiet hours**: pauses writeback to the hard drives at set times (see below).
+- **Cache SSD failure protection**: if an SSD of the RAID 1 cache fails, quiet hours are suspended and the cache is kept empty.
+- **Hard drive activity**: writes, reads and syncs per minute and per drive, and whether they come from this volume.
 - `writeback_percent` setting (1 to 40, the kernel limit).
 - noatime check of the volumes, and a built-in documentation page with copyable commands to check and undo every change.
 - Web sign-in page (works with password managers), English and French interface.
@@ -56,6 +58,19 @@ state. When the container is stopped or updated, it first puts writeback back to
 the safety threshold any more; if it starts again within 15 minutes, the pause resumes without a flush. Only a
 brutal stop (`docker kill`, crash) can leave writeback paused: start the container again, or see the
 Documentation page to restore it by hand. While paused, dirty data only exists on the SSD cache: use a mirrored (RAID 1) cache.
+
+## If a cache SSD fails
+
+While data waits on the SSD cache, its only second copy is the other SSD of the RAID 1. The health of that RAID is
+read every 5 s from `/sys/block/md*/md/`. When an SSD is missing, or while its replacement is being rebuilt:
+- the interface shows a red alert, and the event is logged;
+- **with quiet hours enabled**, the cache is flushed at once, the pause is refused, and `writeback_percent` stays at 0
+  so that new data reaches the drives as soon as possible (expect more drive noise);
+- **with quiet hours disabled**, nothing is changed: use the “Flush cache” button;
+- once the RAID is healthy again, the schedule and the previous `writeback_percent` come back by themselves.
+
+A cache with a single SSD gets a warning, but quiet hours stay available. This tool does not replace the alerts of the
+UGOS Storage Manager, and it does not watch the RAID of the hard drives.
 
 ## Installation
 
@@ -129,6 +144,7 @@ prefer to update by hand. Images are published for amd64 and arm64.
 | `BCM_DATA` | `/data` | persistent data folder |
 | `TZ` | — | time zone used by quiet hours (otherwise the NAS's, through `pid: host`) |
 | `BCM_DEMO` | `0` | `1` simulates two bcache devices |
+| `BCM_DEMO_DEGRADED` | `0` | with `BCM_DEMO`: `1` simulates a failed cache SSD |
 
 ## Try it without a NAS (demo mode)
 ```
@@ -154,6 +170,11 @@ rest:
         unit_of_measurement: "%"
       - name: "SSD cache state"
         value_template: "{{ value_json.devices[0].state }}"
+      - name: "SSD cache RAID"          # ok, degraded, none or unknown: use it for an alert
+        value_template: "{{ value_json.devices[0].raid.state }}"
+      - name: "Hard drive writes"
+        value_template: "{{ (value_json.devices[0].hdd or {}).writes | default(0) }}"
+        unit_of_measurement: "/min"
 
 rest_command:
   flush_ssd_cache:
