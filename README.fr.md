@@ -54,7 +54,10 @@ qui finit après minuit appartient au jour où elle commence : vendredi 21:00 �
 Mesuré sur un RAID5 de 5 disques : cache vidé et recopie en pause, les disques passent de plusieurs écritures
 par seconde à quelques-unes par minute. Le réglage est enregistré dans `data/schedule.json`. L'état est relu
 dans `/sys` toutes les 5 s : après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans
-le bon état. Pendant la pause, les données en attente n'existent que sur le cache SSD : utilisez un cache en miroir (RAID 1).
+le bon état. À l'arrêt ou à la mise à jour du conteneur, la recopie est d'abord remise en fonctionnement normal,
+car plus rien ne surveillerait le seuil de sécurité ; s'il repart dans les 15 minutes, la pause reprend sans
+vidage. Seul un arrêt brutal (`docker kill`, plantage) peut laisser la recopie en pause : relancez le conteneur, ou
+suivez la page Documentation pour la rétablir à la main. Pendant la pause, les données en attente n'existent que sur le cache SSD : utilisez un cache en miroir (RAID 1).
 
 ## Installation
 
@@ -111,7 +114,8 @@ vous préférez mettre à jour à la main. Images publiées pour amd64 et arm64.
   (PBKDF2-SHA256) dans `data/credentials.json` et fait foi ensuite.
 - Sans `BCM_PASSWORD` ni mot de passe enregistré, un mot de passe est généré au premier démarrage et affiché dans les logs du conteneur.
 - 5 échecs de connexion en 5 minutes bloquent l'adresse IP pendant 5 minutes.
-- Mot de passe perdu : supprimer `data/credentials.json` et redémarrer le conteneur.
+- Mot de passe perdu : supprimer `data/credentials.json` et redémarrer le conteneur. Même chose si ce fichier est
+  abîmé : personne ne peut se connecter tant qu'il existe (les journaux le disent), mais la plage silencieuse continue.
 - L'API accepte aussi le HTTP Basic (pour Home Assistant). Les requêtes POST demandent l'en-tête `X-BCM: 1` (protection CSRF).
 
 ## Réglages (variables d'environnement)
@@ -170,6 +174,10 @@ Pratique avant d'éteindre le NAS : lancer `rest_command.vider_cache_ssd`, puis 
 - Les valeurs écrites dans `/sys` sont perdues au redémarrage : UGOS réapplique les siennes.
 - Ne jamais retirer ou désactiver le cache autrement que par le Gestionnaire de stockage d'UGOS.
 - La page **Documentation** intégrée liste chaque modification que l'outil peut faire, comment la vérifier et comment l'annuler.
+
+## Tests
+`python -m unittest discover tests` vérifie la plage silencieuse, les arrêts, les redémarrages et la connexion sur un
+faux `/sys` (sans NAS).
 
 ## Traductions
 Les textes sont dans `static/i18n.js` (interface) et dans la table `MSG` de `app.py` (messages du serveur).

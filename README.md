@@ -52,7 +52,10 @@ ends after midnight belongs to the day it starts: Friday 21:00 → 06:00 runs un
 Measured on a 5-drive RAID5: with the cache flushed and writeback paused, the drives go from several writes
 per second to a few per minute. Settings are stored in `data/schedule.json`. The state is read back from
 `/sys` every 5 s, so after a restart of the container or of the NAS the schedule puts itself back in the right
-state. While paused, dirty data only exists on the SSD cache: use a mirrored (RAID 1) cache.
+state. When the container is stopped or updated, it first puts writeback back to normal, since nothing would watch
+the safety threshold any more; if it starts again within 15 minutes, the pause resumes without a flush. Only a
+brutal stop (`docker kill`, crash) can leave writeback paused: start the container again, or see the
+Documentation page to restore it by hand. While paused, dirty data only exists on the SSD cache: use a mirrored (RAID 1) cache.
 
 ## Installation
 
@@ -109,7 +112,8 @@ prefer to update by hand. Images are published for amd64 and arm64.
   (PBKDF2-SHA256) in `data/credentials.json` and takes precedence.
 - Without `BCM_PASSWORD` or a stored password, one is generated on first start and printed in the container logs.
 - 5 failed sign-ins within 5 minutes block the IP address for 5 minutes.
-- Lost password: delete `data/credentials.json` and restart the container.
+- Lost password: delete `data/credentials.json` and restart the container. Same if that file is damaged: nobody can
+  sign in until it is deleted (the logs say so), but quiet hours keep working.
 - The API also accepts HTTP Basic (for Home Assistant). POST requests need the `X-BCM: 1` header (CSRF protection).
 
 ## Settings (environment variables)
@@ -168,6 +172,9 @@ Handy before shutting the NAS down: call `rest_command.flush_ssd_cache`, then wa
 - Values written to `/sys` are lost on reboot: UGOS applies its own again.
 - Never remove or disable the cache other than through the UGOS Storage Manager.
 - The built-in **Documentation** page lists every change this tool can make, how to check it and how to undo it.
+
+## Tests
+`python -m unittest discover tests` checks quiet hours, stops, restarts and sign-in on a fake `/sys` (no NAS needed).
 
 ## Translations
 Texts live in `static/i18n.js` (interface) and in the `MSG` table of `app.py` (server messages).

@@ -259,7 +259,7 @@ function toast(msg, cls){ const x=$("#toast"); x.textContent=msg; x.className="t
 
 /* ---- security page */
 const SEC = "__security";
-const srcLabel = s => ({file:t("src_file"), env:t("src_env"), generated:t("src_generated")})[s] || s;
+const srcLabel = s => ({file:t("src_file"), env:t("src_env"), generated:t("src_generated"), damaged:t("src_damaged")})[s] || s;
 function renderSecurity(){
   if($("#pwForm")) return; // keep what is being typed
   const a = S.auth || {};

@@ -20,6 +20,9 @@ Environment variables:
 Quiet hours (set in the UI, stored in /data/schedule.json): during the window, writeback from the SSD to
 the hard drives is paused (writeback_running=0) after a fast flush, so the drives stop seeking every few
 seconds; immediate flush if dirty data reaches a safety threshold; flush then back to normal at the end.
+
+When the container stops, writeback goes back to normal, because nobody watches the safety threshold any more.
+/data/state.json remembers what was changed, so the next start can pick up where it left off.
 """
 import base64
 import collections
@@ -30,6 +33,8 @@ import os
 import random
 import re
 import secrets
+import signal
+import sys
 import tempfile
 import threading
 import time
@@ -37,7 +42,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 UNITS = {"": 1, "k": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 
 
@@ -156,6 +161,12 @@ MSG = {
                        "Cache flushed in {s} s; back to normal (writeback_percent {wp}%)."),
     "ev_sched_err": ("Plage silencieuse : action impossible ({err}). Nouvel essai dans 5 min.",
                      "Quiet hours: action failed ({err}). Retrying in 5 min."),
+    "ev_recovered": ("Vidage interrompu par un arrêt du conteneur : writeback_percent remis à {wp} %.",
+                     "Flush interrupted by a container stop: writeback_percent back to {wp}%."),
+    "ev_resumed": ("Conteneur redémarré : la pause reprend, sans vidage.",
+                   "Container restarted: the pause resumes, without a flush."),
+    "ev_stop": ("Arrêt du conteneur : recopie remise en fonctionnement normal (writeback_percent {wp} %).",
+                "Container stopping: writeback back to normal (writeback_percent {wp}%)."),
     "ev_sched_on": ("Plage silencieuse activée ({start} → {end}, seuil {gb}{day}).",
                     "Quiet hours enabled ({start} → {end}, threshold {gb}{day})."),
     "ev_sched_off": ("Plage silencieuse désactivée ({start} → {end}, seuil {gb}{day}).",
@@ -320,6 +331,20 @@ def host_system():
     return res
 
 
+def write_json(path, obj, durable=False):
+    """Atomic write. durable=True also waits for the disk: kept for rare writes, because bcache passes every
+    sync on to the hard drives."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj))
+        if durable:
+            f.flush()
+            os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
 def write_attr(name, attr, value):
     if READ_ONLY:
         raise AppError("read_only")
@@ -338,6 +363,46 @@ EVENTS = collections.deque(maxlen=40)
 SCHED_RETRY = {}  # device -> time of the last failure (wait 5 min before retrying)
 LAST_FLUSH = {}   # device -> end of the last flush (daytime "interval" mode counts from there)
 PREV_IN = {}      # device -> were we in the quiet hours window at the previous tick
+SAVED = {}        # state left by the previous run, per device, until recover() has dealt with it
+RESUME_SECONDS = 900  # restarted within this time: the pause resumes without a flush
+_state_written = None
+
+
+def load_state():
+    """State of the previous run. A missing or damaged file only means there is nothing to recover."""
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        for name, v in raw.items():
+            wp, last = to_int(v.get("restore")), v.get("last_flush")
+            if DEV_RE.match(name):
+                SAVED[name] = {"restore": wp if wp and 1 <= wp <= MAX_WP else None,
+                               "last_flush": float(last) if last else None,
+                               "stopped": float(v.get("stopped") or 0), "in_window": v.get("in_window") is True}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
+def save_state(extra=None):
+    """Call with LOCK. Remembers what must be put back, so that a restart does not lose it. extra: devices
+    about to be changed, or being released by a stop."""
+    global _state_written
+    state = {k: dict(v) for k, v in SAVED.items()}  # not recovered yet: keep
+    for name, t in LAST_FLUSH.items():
+        state.setdefault(name, {})["last_flush"] = t
+    for name, job in JOBS.items():
+        if job["status"] in ("running", "error"):
+            state.setdefault(name, {})["restore"] = job["restore"]
+    for name, wp in PAUSE_RESTORE.items():
+        state.setdefault(name, {})["restore"] = wp
+    for name, v in (extra or {}).items():
+        state.setdefault(name, {}).update(v)
+    if state == _state_written:
+        return
+    try:
+        write_json(STATE_FILE, state)
+        _state_written = state
+    except OSError:
+        pass  # without /data, the state only lives in memory
 
 
 def log_event(name, key, **kw):
@@ -352,11 +417,14 @@ def _start_flush(name, origin):
         raise AppError("flush_running")
     d = read_device(name)
     wp = d["writeback_percent"]
-    restore = wp if wp and wp > 0 else PAUSE_RESTORE.get(name, DEFAULT_WP)
+    left = (SAVED.get(name) or {}).get("restore")
+    restore = wp if wp and wp > 0 else PAUSE_RESTORE.get(name) or left or DEFAULT_WP
+    save_state({name: {"restore": restore}})  # before touching /sys: a crash right after can still be undone
     write_attr(name, "writeback_percent", 0)
     if d["writeback_running"] == "0":
         write_attr(name, "writeback_running", 1)
     PAUSE_RESTORE.pop(name, None)
+    SAVED.pop(name, None)
     JOBS[name] = {"status": "running", "started": time.time(), "ended": None, "origin": origin,
                   "start_bytes": d["dirty_bytes"] or 0, "last_bytes": d["dirty_bytes"] or 0,
                   "restore": restore, "error": None, "then": None}
@@ -391,6 +459,7 @@ def cancel_flush(name):
         _settle(name, job)
         job.update(status="cancelled", ended=time.time())
         LAST_FLUSH[name] = job["ended"]
+        save_state()
         return dict(job)
 
 
@@ -403,9 +472,73 @@ def set_writeback(name, value):
             raise AppError("cancel_first")
         if name in PAUSE_RESTORE:  # paused: applied at the end of quiet hours
             PAUSE_RESTORE[name] = value
+            save_state()
             return "later"
         write_attr(name, "writeback_percent", value)
         return "now"
+
+
+def recover(name, d, now):
+    """First look at a device after a start, with LOCK: undo or resume what the previous run left behind.
+    Returns the device state, read again if it was changed."""
+    old = SAVED.get(name)
+    if old is None or READ_ONLY or (JOBS.get(name) or {}).get("status") == "running":
+        return d
+    if now - SCHED_RETRY.get(name, 0) < 300:
+        return d
+    wp, paused = d["writeback_percent"], d["writeback_running"] == "0"
+    dirty, restore = d["dirty_bytes"], old["restore"]
+    try:
+        if old["last_flush"]:
+            LAST_FLUSH[name] = min(old["last_flush"], now)
+        if paused:  # killed during a pause: schedule_tick decides what comes next
+            if restore:
+                PAUSE_RESTORE[name] = restore
+        elif wp == 0 and restore:  # killed during a flush
+            if SCHED.wants_pause():
+                PAUSE_RESTORE[name] = restore  # schedule_tick starts the flush again, then pauses
+            else:
+                write_attr(name, "writeback_percent", restore)
+                log_event(name, "ev_recovered", wp=restore)
+        elif (wp and 0 <= now - old["stopped"] < RESUME_SECONDS and SCHED.wants_pause()
+              and dirty is not None and dirty < SCHED.threshold_gb(d) * UNITS["G"]):
+            # clean stop during a pause, a moment ago (update, restart): no need to wake the drives with a flush
+            PAUSE_RESTORE[name] = wp
+            save_state({name: {"restore": wp}})
+            write_attr(name, "writeback_running", 0)
+            write_attr(name, "writeback_percent", 0)
+            PREV_IN[name] = old["in_window"]  # the window opened meanwhile: schedule_tick does its opening flush
+            log_event(name, "ev_resumed")
+        SAVED.pop(name, None)
+        save_state()
+    except AppError as e:
+        SCHED_RETRY[name] = now
+        log_event(name, "ev_sched_err", err=e.ref())
+    return read_device(name)
+
+
+def release():
+    """The container stops: put writeback back to normal on every device we had paused or were flushing.
+    Otherwise it would stay paused with nobody watching the safety threshold."""
+    global STOPPING
+    with LOCK:
+        STOPPING = True
+        todo = {n: (j["restore"], False) for n, j in JOBS.items() if j["status"] in ("running", "error")}
+        todo.update({n: (wp, True) for n, wp in PAUSE_RESTORE.items()})
+        left, inw = {}, SCHED.in_window()
+        for name, (wp, was_paused) in todo.items():
+            try:
+                write_attr(name, "writeback_percent", wp)
+                write_attr(name, "writeback_running", 1)
+                log_event(name, "ev_stop", wp=wp)
+                if was_paused:
+                    left[name] = {"stopped": time.time(), "in_window": inw}
+            except AppError as e:
+                print(f"{name}: {e}", flush=True)
+        save_state(left)
+
+
+STOPPING = False
 
 
 def schedule_tick(name, d, now):
@@ -466,6 +599,8 @@ def monitor_loop():
             hist.append([int(now), d["dirty_bytes"], tot["cache_hits"], tot["cache_misses"]])
             del hist[:-HISTORY_POINTS]
             with LOCK:
+                if STOPPING:
+                    return
                 job = JOBS.get(name)
                 if job and job["status"] == "running":
                     job["last_bytes"] = d["dirty_bytes"]
@@ -486,8 +621,13 @@ def monitor_loop():
                         except AppError as e:
                             job.update(status="error", ended=now, error=e.ref())
                             SCHED_RETRY[name] = now
+                        save_state()
                     continue
-                schedule_tick(name, d, now)
+                try:
+                    schedule_tick(name, recover(name, d, now), now)
+                    save_state()
+                except Exception as e:  # noqa: BLE001 - this thread watches the safety threshold: it must survive
+                    print(f"{name}: unexpected error in quiet hours: {e!r}", flush=True)
         time.sleep(SAMPLE_SECONDS)
 
 
@@ -574,6 +714,7 @@ if DEMO:
 DATA = Path(os.environ.get("BCM_DATA", str(SIM.root / "data") if DEMO else "/data"))
 CRED_FILE = DATA / "credentials.json"
 SESSIONS_FILE = DATA / "sessions.json"
+STATE_FILE = DATA / "state.json"
 PBKDF2_ITER = 240_000
 MIN_PW_LEN = 10
 MAX_FAILS, FAIL_WINDOW = 5, 300  # 5 failures within 5 min -> blocked for 5 min
@@ -604,7 +745,13 @@ class Auth:
         self.source = None  # "file" | "env" | "generated"
         self.cred = None
         if CRED_FILE.is_file():
-            self.cred, self.source = json.loads(CRED_FILE.read_text()), "file"
+            self.cred, self.source = self._load_cred(), "file"
+            if self.cred is None:
+                # Never fall back to BCM_PASSWORD here: it may be the old one, or the example of the README.
+                self.cred, self.source = hash_pw(secrets.token_urlsafe(32)), "damaged"
+                print("=" * 64 + f"\nWARNING: {CRED_FILE} is damaged or unreadable: nobody can sign in.\n"
+                      "Quiet hours keep working. Delete this file and restart the container to go back to\n"
+                      "BCM_PASSWORD.\n" + "=" * 64, flush=True)
         elif PASSWORD:
             self.cred, self.source = hash_pw(PASSWORD), "env"
         elif DEMO:
@@ -619,13 +766,21 @@ class Auth:
                   + "Change it in the UI (Security).\n" + "=" * 64, flush=True)
         self.user = self.cred.get("user", USER) if self.cred else USER
 
+    @staticmethod
+    def _load_cred():
+        """Stored password, or None if the file is damaged."""
+        try:
+            c = json.loads(CRED_FILE.read_text())
+            if (bytes.fromhex(c["salt"]) and len(bytes.fromhex(c["hash"])) == 32 and isinstance(c["iter"], int)
+                    and c["iter"] > 0 and isinstance(c.get("user", ""), str)):
+                return c
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
     def _save(self, cred):
         try:
-            DATA.mkdir(parents=True, exist_ok=True)
-            tmp = CRED_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(cred))
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, CRED_FILE)
+            write_json(CRED_FILE, cred, durable=True)
             return True
         except OSError:
             return False
@@ -673,11 +828,7 @@ class Auth:
     def _save_sessions(self):
         """Call with self.lock."""
         try:
-            DATA.mkdir(parents=True, exist_ok=True)
-            tmp = SESSIONS_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({k: {"exp": v["exp"], "ttl": v["ttl"]} for k, v in self.sessions.items()}))
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, SESSIONS_FILE)
+            write_json(SESSIONS_FILE, {k: {"exp": v["exp"], "ttl": v["ttl"]} for k, v in self.sessions.items()})
         except OSError:
             pass  # without /data, sessions only live in memory
 
@@ -898,10 +1049,7 @@ class Schedule:
         if cfg["enabled"] and READ_ONLY:
             raise AppError("sched_ro")
         try:
-            DATA.mkdir(parents=True, exist_ok=True)
-            tmp = SCHED_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(cfg))
-            os.replace(tmp, SCHED_FILE)
+            write_json(SCHED_FILE, cfg)
         except OSError as e:
             raise AppError("data_not_writable") from e
         with LOCK:
@@ -950,6 +1098,8 @@ SCHED = Schedule()
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = f"bcache-monitor/{VERSION}"
+    timeout = 30    # seconds: a silent client must not hold a thread forever
+    command = None  # not set yet when a client times out before sending its request
 
     def log_message(self, fmt, *args):
         if self.command == "POST":
@@ -1075,6 +1225,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.msg(403, "csrf")
         try:
             length = min(int(self.headers.get("Content-Length", "0")), 4096)
+            if length < 0:  # read(-1) would wait for the client to hang up
+                raise ValueError
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
@@ -1133,7 +1285,24 @@ class Handler(BaseHTTPRequestHandler):
         self.msg(404, "not_found")
 
 
+def on_stop(signum, frame):
+    """docker stop / restart / update (SIGTERM): leave serve_forever, then release() runs in main()."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.exit(0)
+
+
 def main():
+    load_state()
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    try:
+        run()
+    finally:
+        release()
+
+
+def run():
     threading.Thread(target=monitor_loop, daemon=True).start()
     mode = "DEMO" if DEMO else ("read-only" if READ_ONLY else "read/write")
     print(f"bcache monitor {VERSION} on port {PORT} ({mode}), sysfs={SYS_ROOT}, devices={list_devices()}", flush=True)

@@ -24,7 +24,7 @@ en: {
   mode_writearound: "Writearound", mode_none: "Disabled",
   // security
   sec_title: "Security", sec_sub: "Access to this interface",
-  src_file: "set in this interface", src_env: "initial password from the stack (BCM_PASSWORD)", src_generated: "generated on first start",
+  src_file: "set in this interface", src_env: "initial password from the stack (BCM_PASSWORD)", src_generated: "generated on first start", src_damaged: "damaged file (see the container logs)",
   sec_warn: "The current password is the <b>{src}</b>. Replace it with your own.",
   account: "Account", user: "User", pw_source: "Password source", auth_off: "Authentication disabled (demo)",
   change_pw: "Change password", cur_pw: "Current password", new_pw: "New password", confirm_pw: "Confirm",
@@ -67,7 +67,7 @@ en: {
         <li><b>At the end</b>: fast flush, then back to normal operation.</li>
         <li>The window can be the same every day, or set day by day (a day can also be switched off).</li>
         <li><b>During the day</b>: normal operation, or writeback paused too with a short flush every N hours. Either way, each night starts with an empty cache.</li>
-        <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state. The “Flush cache” button still works during the window.</li>
+        <li>After a restart of the container or of the NAS, the schedule puts itself back in the right state (after a short stop, under 15 minutes, the pause resumes without a flush). The “Flush cache” button still works during the window.</li>
       </ul>
       <p>While paused, dirty data only exists on the SSD cache (as usual, but for longer): use a mirrored (RAID 1) cache. Settings are stored in <code>/data/schedule.json</code>.</p>`,
   orig_manual: "Manual flush", orig_schedule_start: "Quiet hours start", orig_schedule_end: "Quiet hours end",
@@ -132,7 +132,7 @@ fr: {
   mode_writeback: "Lecture-écriture (writeback)", mode_writethrough: "Lecture seule (writethrough)",
   mode_writearound: "Writearound", mode_none: "Désactivé",
   sec_title: "Sécurité", sec_sub: "Accès à l'interface",
-  src_file: "défini dans l'interface", src_env: "mot de passe initial du stack (BCM_PASSWORD)", src_generated: "généré au premier démarrage",
+  src_file: "défini dans l'interface", src_env: "mot de passe initial du stack (BCM_PASSWORD)", src_generated: "généré au premier démarrage", src_damaged: "fichier abîmé (voir les journaux du conteneur)",
   sec_warn: "Le mot de passe actuel est le <b>{src}</b>. Remplacez-le par le vôtre.",
   account: "Compte", user: "Utilisateur", pw_source: "Origine du mot de passe", auth_off: "Authentification désactivée (démo)",
   change_pw: "Changer le mot de passe", cur_pw: "Mot de passe actuel", new_pw: "Nouveau mot de passe", confirm_pw: "Confirmation",
@@ -173,7 +173,7 @@ fr: {
         <li><b>À la fin de la plage</b> : vidage rapide, puis retour au fonctionnement normal.</li>
         <li>La plage peut être la même tous les jours, ou réglée jour par jour (un jour peut aussi être désactivé).</li>
         <li><b>En journée</b> : fonctionnement normal, ou recopie aussi en pause avec un court vidage toutes les N heures. Dans les deux cas, chaque nuit commence avec un cache vide.</li>
-        <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état. Le bouton « Vider le cache » reste utilisable pendant la plage.</li>
+        <li>Après un redémarrage du conteneur ou du NAS, le planning se remet de lui-même dans le bon état (après un arrêt court, moins de 15 minutes, la pause reprend sans vidage). Le bouton « Vider le cache » reste utilisable pendant la plage.</li>
       </ul>
       <p>Pendant la pause, les données en attente n'existent que sur le cache SSD (comme en temps normal, mais plus longtemps) : utilisez un cache en miroir (RAID 1). Le réglage est enregistré dans <code>/data/schedule.json</code>.</p>`,
   orig_manual: "Vidage manuel", orig_schedule_start: "Début de la plage silencieuse", orig_schedule_end: "Fin de la plage silencieuse",
@@ -283,7 +283,7 @@ en: h => `
   <div class="card"><header><h4>3. Quiet hours (hard drive noise)</h4><span class="badge">optional</span></header><div class="body">
     <p><b>Where the noise comes from:</b> outside a flush, bcache copies dirty data to the drives at its minimum rate (about 4 KB/s): one small write every 2-3 seconds. On a RAID5, each small write means reading and rewriting parity, so every drive seeks. Measured on a 5-drive RAID5: with the cache flushed and writeback paused, the drives go from several writes per second to a few per minute.</p>
     <p><b>What:</b> the <b>Quiet hours</b> page pauses writeback (<code>writeback_running=0</code>) at set times, with a fast flush at the start and at the end, and an immediate flush above the safety threshold.</p>
-    <h4>Disable</h4><p>Uncheck “Enable quiet hours” and save: if writeback is paused, the container flushes the cache and goes back to normal. If the container is stopped while writeback is paused, restore it by hand:</p>
+    <h4>Disable</h4><p>Uncheck “Enable quiet hours” and save: if writeback is paused, the container flushes the cache and goes back to normal. Stopping the container also puts writeback back to normal. Only a brutal stop (<code>docker kill</code>, crash) can leave it paused: start the container again, or restore it by hand:</p>
     ${h.cmd(BCACHE_RESET)}
     <h4>Leads that did not help (for reference)</h4>
     <p>A longer RAID bitmap delay (<code>/sys/block/mdN/md/bitmap/time_base</code>, 5 → 60 s) made no difference. noatime reduces the amount of writes but not the trickle itself.</p>
@@ -293,7 +293,7 @@ en: h => `
     <ul>
       <li><b>Privileges:</b> <code>privileged: true</code> to write to <code>/sys</code> (flush, writeback_percent, quiet hours) and <code>pid: host</code> to read the host's mounts, services and time zone (this page). Read-only version: remove <code>privileged</code> and set <code>BCM_READ_ONLY: "1"</code>.</li>
       <li><b>It changes nothing persistent</b> on the NAS: only temporary values in <code>/sys</code> (sections 2 and 3).</li>
-      <li><b>Its data</b> lives in the <code>data</code> folder next to the stack: hashed password, sessions, quiet hours settings.</li>
+      <li><b>Its data</b> lives in the <code>data</code> folder next to the stack: hashed password, sessions, quiet hours settings, and the values to put back after a restart.</li>
       <li><b>Keep it on your local network</b>: never expose it to the Internet (use a VPN for remote access).</li>
     </ul>
     <h4>Lost password</h4>
@@ -330,7 +330,7 @@ fr: h => `
   <div class="card"><header><h4>3. Plage silencieuse (bruit des disques)</h4><span class="badge">optionnel</span></header><div class="body">
     <p><b>D'où vient le bruit :</b> hors vidage, bcache recopie les données en attente vers les disques à sa vitesse minimale (environ 4 Ko/s) : une petite écriture toutes les 2 à 3 secondes. Sur un RAID5, chaque petite écriture oblige à relire et réécrire la parité, donc tous les disques bougent leurs têtes. Mesuré sur un RAID5 de 5 disques : cache vidé et recopie en pause, les disques passent de plusieurs écritures par seconde à quelques-unes par minute.</p>
     <p><b>Quoi :</b> la page <b>Plage silencieuse</b> met la recopie en pause (<code>writeback_running=0</code>) aux heures choisies, avec un vidage rapide au début et à la fin, et un vidage immédiat au-delà du seuil de sécurité.</p>
-    <h4>Désactiver</h4><p>Décocher « Activer la plage silencieuse » puis Enregistrer : si la recopie est en pause, le conteneur vide le cache et remet le fonctionnement normal. Si le conteneur est arrêté pendant une pause, remettre à la main :</p>
+    <h4>Désactiver</h4><p>Décocher « Activer la plage silencieuse » puis Enregistrer : si la recopie est en pause, le conteneur vide le cache et remet le fonctionnement normal. Arrêter le conteneur remet aussi la recopie en fonctionnement normal. Seul un arrêt brutal (<code>docker kill</code>, plantage) peut la laisser en pause : relancer le conteneur, ou remettre à la main :</p>
     ${h.cmd(BCACHE_RESET)}
     <h4>Pistes sans effet (pour mémoire)</h4>
     <p>Allonger le délai du bitmap RAID (<code>/sys/block/mdN/md/bitmap/time_base</code>, 5 → 60 s) n'a rien changé. noatime réduit la quantité d'écritures, mais pas le goutte-à-goutte lui-même.</p>
@@ -340,7 +340,7 @@ fr: h => `
     <ul>
       <li><b>Droits :</b> <code>privileged: true</code> pour écrire dans <code>/sys</code> (vidage, writeback_percent, plage silencieuse) et <code>pid: host</code> pour lire les montages, services et fuseau horaire de l'hôte (cette page). Version lecture seule : retirer <code>privileged</code> et mettre <code>BCM_READ_ONLY: "1"</code>.</li>
       <li><b>Il ne modifie rien de façon permanente</b> sur le NAS : seulement des valeurs temporaires dans <code>/sys</code> (sections 2 et 3).</li>
-      <li><b>Ses données</b> sont dans le dossier <code>data</code> à côté du stack : mot de passe haché, sessions, réglages de la plage silencieuse.</li>
+      <li><b>Ses données</b> sont dans le dossier <code>data</code> à côté du stack : mot de passe haché, sessions, réglages de la plage silencieuse, et valeurs à remettre après un redémarrage.</li>
       <li><b>Gardez-le sur votre réseau local</b> : ne l'exposez jamais sur Internet (passez par un VPN pour un accès à distance).</li>
     </ul>
     <h4>Mot de passe perdu</h4>
